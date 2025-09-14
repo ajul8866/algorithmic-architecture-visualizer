@@ -1,0 +1,9 @@
+# Core dependencies for AST parsing and analysis
+ast-decompiler>=0.7.0
+networkx>=3.1
+
+# Web framework for the API
+flask>=2.3.0
+
+# Web interface dependencies
+js2py>=0.74
