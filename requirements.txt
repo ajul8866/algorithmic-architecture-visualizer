@@ -1,9 +1,25 @@
-# Core dependencies for AST parsing and analysis
-ast-decompiler>=0.7.0
-networkx>=3.1
+# Core parsing and AST manipulation
+astor>=0.8
 
-# Web framework for the API
-flask>=2.3.0
+# Instrumentation for runtime tracking
+wrapt>=1.13.0
 
-# Web interface dependencies
-js2py>=0.74
+# Data structures and graph algorithms
+networkx>=2.6
+
+# Web framework and server
+flask>=2.0.0
+flask-socketio>=5.0.0
+
+# Data serialization
+jsonschema>=3.2.0
+
+# Resource monitoring
+psutil>=5.8.0
+
+# Development and testing dependencies
+pytest>=6.2.0
+pytest-cov>=2.12.0
+black>=21.0.0
+isort>=5.9.0
+flake8>=3.9.0
