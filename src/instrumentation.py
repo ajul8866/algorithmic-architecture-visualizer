@@ -1,338 +1,390 @@
-"""
-Code instrumentation module for runtime tracking.
+"""Instrumentation module for tracking runtime behavior of Python code.
 
-This module provides decorators and monkey-patching utilities
-to track function calls, variable states, and execution flow.
+This module provides monkey-patching capabilities to track function calls,
+variable states, and memory usage during code execution.
 """
 
-import builtins
-import functools
-import inspect
 import sys
-import threading
 import time
-import traceback
-from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-from .config import config
-from .data_models import CallEvent, VariableSnapshot, FunctionInfo
+import gc
+import inspect
+import functools
+import psutil
+from collections import defaultdict, deque
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 from .logger import get_logger
-from .performance_tracker import performance_tracker
-
-logger = get_logger(__name__)
+from .data_models import CallEvent, VariableSnapshot, PerformanceSnapshot
 
 
-class CallStackManager:
-    """Manages the call stack during execution."""
+class InstrumentationMixin:
+    """Mixin class providing core instrumentation capabilities."""
     
     def __init__(self):
-        """Initialize call stack manager."""
-        self._stack: List[CallEvent] = []
-        self._lock = threading.Lock()
-        self._call_events: List[CallEvent] = []
-        self._active_threads: Set[int] = set()
+        self.logger = get_logger(__name__)
+        self.active_traces: Set[str] = set()
+        self.call_stack: List[CallEvent] = []
+        self.variable_history: Dict[str, List[VariableSnapshot]] = defaultdict(list)
+        self.performance_history: deque = deque(maxlen=1000)
+        self.start_time: Optional[float] = None
+        self.process = psutil.Process()
+        self.enabled = False
         
-    def push_call(self, func_name: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> CallEvent:
-        """Push a new function call onto the stack."""
-        with self._lock:
-            event = CallEvent(
-                id=len(self._call_events),
-                function_name=func_name,
-                args=args,
-                kwargs=kwargs,
-                timestamp=time.time(),
-                thread_id=threading.get_ident(),
-                depth=len(self._stack)
-            )
-            
-            self._stack.append(event)
-            self._call_events.append(event)
-            self._active_threads.add(event.thread_id)
-            
-            # Record function entry with performance tracker
-            performance_tracker.record_function_entry(func_name)
-            
-            return event
-    
-    def pop_call(self, return_value: Any = None, exception: Optional[Exception] = None) -> Optional[CallEvent]:
-        """Pop the current function call from the stack."""
-        with self._lock:
-            if not self._stack:
-                return None
-                
-            event = self._stack.pop()
-            
-            # Update event with completion details
-            event.return_value = return_value
-            event.exception = exception
-            event.duration = time.time() - event.timestamp
-            
-            # Record function exit with performance tracker
-            performance_tracker.record_function_exit(event.function_name)
-            
-            return event
-    
-    def get_current_depth(self, thread_id: Optional[int] = None) -> int:
-        """Get the current call stack depth."""
-        with self._lock:
-            if thread_id:
-                return sum(1 for e in self._stack if e.thread_id == thread_id)
-            return len(self._stack)
-    
-    def get_call_events(self) -> List[CallEvent]:
-        """Get all recorded call events."""
-        with self._lock:
-            return self._call_events.copy()
-    
-    def get_active_stack(self) -> List[CallEvent]:
-        """Get the current active call stack."""
-        with self._lock:
-            return self._stack.copy()
-    
-    def reset(self) -> None:
-        """Reset the call stack manager."""
-        with self._lock:
-            self._stack.clear()
-            self._call_events.clear()
-            self._active_threads.clear()
-
-
-class VariableTracker:
-    """Tracks variable states during execution."""
-    
-    def __init__(self):
-        """Initialize variable tracker."""
-        self._snapshots: List[VariableSnapshot] = []
-        self._lock = threading.Lock()
-        self._tracked_modules: Set[str] = set()
+    def enable(self):
+        """Enable instrumentation."""
+        self.enabled = True
+        self.start_time = time.time()
+        self.logger.info("Instrumentation enabled")
         
-    def track_module(self, module_name: str) -> None:
-        """Add a module to track variables from."""
-        with self._lock:
-            self._tracked_modules.add(module_name)
-    
-    def capture_snapshot(self, frame, event: str) -> Optional[VariableSnapshot]:
-        """Capture a variable snapshot from the current frame."""
-        if event not in ('line', 'call', 'return'):
-            return None
-            
-        # Only track frames from modules we're interested in
-        module_name = frame.f_globals.get('__name__', '')
-        if module_name not in self._tracked_modules:
-            return None
-            
+    def disable(self):
+        """Disable instrumentation."""
+        self.enabled = False
+        self.logger.info("Instrumentation disabled")
+        
+    def _get_caller_info(self, skip_frames: int = 2) -> Dict[str, Any]:
+        """Get information about the calling frame."""
+        frame = inspect.currentframe()
         try:
-            # Capture local variables
-            local_vars = {}
-            for name, value in frame.f_locals.items():
-                # Skip special variables and large objects
-                if not name.startswith('__') and not inspect.ismodule(value):
-                    try:
-                        # Get variable size approximation
-                        size = sys.getsizeof(value)
-                        if size < config.get('instrumentation.max_var_size', 10240):  # 10KB default
-                            local_vars[name] = {
-                                'type': type(value).__name__,
-                                'size': size,
-                                'repr': repr(value)[:100],  # Truncate long representations
-                                'id': id(value)
-                            }
-                    except Exception:
-                        # Skip variables that can't be introspected
-                        continue
+            for _ in range(skip_frames):
+                if frame is None:
+                    break
+                frame = frame.f_back
             
-            if not local_vars:
-                return None
+            if frame is None:
+                return {}
                 
-            snapshot = VariableSnapshot(
+            info = {
+                'filename': frame.f_code.co_filename,
+                'function': frame.f_code.co_name,
+                'lineno': frame.f_lineno,
+                'locals': dict(frame.f_locals),
+                'globals': dict(frame.f_globals)
+            }
+            return info
+        finally:
+            del frame
+            
+    def _capture_performance_snapshot(self, context: Optional[Dict[str, Any]] = None) -> PerformanceSnapshot:
+        """Capture current system performance metrics."""
+        try:
+            memory_info = self.process.memory_info()
+            cpu_percent = self.process.cpu_percent()
+            threads = self.process.num_threads()
+            
+            return PerformanceSnapshot(
                 timestamp=time.time(),
-                frame_info=f'{module_name}:{frame.f_lineno}',
-                variables=local_vars,
-                thread_id=threading.get_ident()
+                memory_used=memory_info.rss,
+                cpu_percent=cpu_percent,
+                thread_count=threads,
+                context=context or {}
             )
-            
-            with self._lock:
-                self._snapshots.append(snapshot)
-            
-            return snapshot
-            
-        except Exception as e:
-            logger.debug(f"Error capturing variable snapshot: {e}")
-            return None
-    
-    def get_snapshots(self) -> List[VariableSnapshot]:
-        """Get all variable snapshots."""
-        with self._lock:
-            return self._snapshots.copy()
-    
-    def reset(self) -> None:
-        """Reset the variable tracker."""
-        with self._lock:
-            self._snapshots.clear()
-            self._tracked_modules.clear()
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
+            self.logger.warning(f"Failed to capture performance snapshot: {e}")
+            return PerformanceSnapshot(
+                timestamp=time.time(),
+                memory_used=0,
+                cpu_percent=0.0,
+                thread_count=0,
+                context=context or {}
+            )
 
 
-class InstrumentationManager:
-    """Main instrumentation manager that coordinates all tracking."""
+class FunctionTracer(InstrumentationMixin):
+    """Traces function calls and tracks their execution."""
     
     def __init__(self):
-        """Initialize instrumentation manager."""
-        self.call_stack = CallStackManager()
-        self.variable_tracker = VariableTracker()
-        self._instrumented_functions: Set[Callable] = set()
-        self._original_functions: Dict[Callable, Callable] = {}
-        self._is_active = False
-        self._trace_function: Optional[Callable] = None
+        super().__init__()
+        self.wrapped_functions: Dict[Callable, Callable] = {}
+        self.call_counts: Dict[str, int] = defaultdict(int)
         
-    def instrument_function(self, func: Callable) -> Callable:
-        """Instrument a single function for tracking."""
-        if func in self._instrumented_functions:
-            return func
+    def trace_function(self, func: Callable) -> Callable:
+        """Wrap a function to trace its execution."""
+        if func in self.wrapped_functions:
+            return self.wrapped_functions[func]
             
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            # Push call onto stack
-            event = self.call_stack.push_call(func.__name__, args, kwargs)
+            if not self.enabled:
+                return func(*args, **kwargs)
+                
+            # Get caller information
+            caller_info = self._get_caller_info()
+            func_name = func.__name__
+            func_module = func.__module__
+            
+            # Create call event
+            call_event = CallEvent(
+                function_name=func_name,
+                module_name=func_module,
+                line_number=caller_info.get('lineno', 0),
+                args=self._sanitize_args(args),
+                kwargs=self._sanitize_args(kwargs),
+                timestamp=time.time(),
+                call_id=f"{func_name}_{time.time()}"
+            )
+            
+            # Add to call stack
+            self.call_stack.append(call_event)
+            
+            # Capture performance before
+            perf_before = self._capture_performance_snapshot({
+                'event': 'function_start',
+                'function': func_name
+            })
             
             try:
-                # Execute the original function
                 result = func(*args, **kwargs)
                 
-                # Pop call with successful result
-                self.call_stack.pop_call(return_value=result)
+                # Capture performance after
+                perf_after = self._capture_performance_snapshot({
+                    'event': 'function_end',
+                    'function': func_name
+                })
+                
+                # Update metrics
+                call_event.duration = perf_after.timestamp - perf_before.timestamp
+                call_event.return_value = self._sanitize_value(result)
+                self.call_counts[func_name] += 1
                 
                 return result
-                
             except Exception as e:
-                # Pop call with exception
-                self.call_stack.pop_call(exception=e)
+                # Record exception
+                call_event.exception = str(e)
+                perf_after = self._capture_performance_snapshot({
+                    'event': 'function_error',
+                    'function': func_name
+                })
                 raise
+            finally:
+                # Remove from call stack
+                if self.call_stack and self.call_stack[-1].call_id == call_event.call_id:
+                    self.call_stack.pop()
+                    
+                # Store performance data
+                self.performance_history.append(perf_before)
+                if 'perf_after' in locals():
+                    self.performance_history.append(perf_after)
         
-        # Store original function and mark as instrumented
-        self._original_functions[wrapper] = func
-        self._instrumented_functions.add(func)
-        
+        self.wrapped_functions[func] = wrapper
         return wrapper
-    
-    def instrument_module(self, module) -> None:
-        """Instrument all functions in a module."""
-        if not hasattr(module, '__name__'):
-            raise ValueError("Invalid module object")
-            
-        module_name = module.__name__
-        logger.debug(f"Instrumenting module: {module_name}")
         
-        # Track variables from this module
-        self.variable_tracker.track_module(module_name)
+    def _sanitize_args(self, args: Union[tuple, dict]) -> Union[tuple, dict]:
+        """Sanitize function arguments to prevent storing sensitive data."""
+        if isinstance(args, dict):
+            return {k: self._sanitize_value(v) for k, v in args.items()}
+        return tuple(self._sanitize_value(arg) for arg in args)
         
-        # Instrument all functions and methods
-        for name, obj in inspect.getmembers(module):
-            if inspect.isfunction(obj) and obj.__module__ == module_name:
-                try:
-                    # Replace the function with instrumented version
-                    setattr(module, name, self.instrument_function(obj))
-                except Exception as e:
-                    logger.warning(f"Could not instrument function {name}: {e}")
-            elif inspect.isclass(obj) and obj.__module__ == module_name:
-                # Instrument methods in the class
-                for method_name, method in inspect.getmembers(obj, inspect.isfunction):
-                    if method.__module__ == module_name:
-                        try:
-                            setattr(obj, method_name, self.instrument_function(method))
-                        except Exception as e:
-                            logger.warning(f"Could not instrument method {method_name}: {e}")
-    
-    def _trace_calls(self, frame, event, arg):
-        """Trace function for capturing line-by-line execution."""
-        if not self._is_active:
-            return None
-            
+    def _sanitize_value(self, value: Any) -> str:
+        """Convert a value to a safe string representation."""
         try:
-            # Capture variable snapshots
-            self.variable_tracker.capture_snapshot(frame, event)
-        except Exception as e:
-            logger.debug(f"Error in trace function: {e}")
-        
-        return self._trace_function
+            if isinstance(value, (str, int, float, bool)):
+                return str(value)
+            return f"<{type(value).__name__}>"
+        except Exception:
+            return "<?>"
+
+
+class VariableTracker(InstrumentationMixin):
+    """Tracks variable state changes during execution."""
     
-    def start_instrumentation(self) -> None:
-        """Start global instrumentation."""
-        if self._is_active:
-            logger.warning("Instrumentation is already active")
+    def __init__(self):
+        super().__init__()
+        self.tracked_vars: Dict[str, Any] = {}
+        self.var_snapshots: List[VariableSnapshot] = []
+        
+    def track_variable(self, name: str, value: Any) -> None:
+        """Track a variable's state change."""
+        if not self.enabled:
             return
             
-        self._is_active = True
+        # Get current context
+        context = self._get_caller_info()
         
-        # Start performance tracking
-        performance_tracker.start_tracking()
+        # Create snapshot
+        snapshot = VariableSnapshot(
+            variable_name=name,
+            value=self._sanitize_value(value),
+            type_name=type(value).__name__,
+            timestamp=time.time(),
+            function_name=context.get('function', 'unknown'),
+            line_number=context.get('lineno', 0)
+        )
         
-        # Set up tracing
-        self._trace_function = self._trace_calls
-        sys.settrace(self._trace_function)
+        # Store snapshot
+        self.variable_history[name].append(snapshot)
+        self.var_snapshots.append(snapshot)
         
-        logger.info("Started code instrumentation")
+        # Update tracked value
+        self.tracked_vars[name] = value
+        
+    def _sanitize_value(self, value: Any) -> str:
+        """Convert a value to a safe string representation."""
+        try:
+            if isinstance(value, (str, int, float, bool)):
+                return str(value)
+            return f"<{type(value).__name__}>"
+        except Exception:
+            return "<?>"
+
+
+class MemoryTracker(InstrumentationMixin):
+    """Tracks memory usage and garbage collection events."""
     
-    def stop_instrumentation(self) -> None:
-        """Stop global instrumentation."""
-        if not self._is_active:
+    def __init__(self):
+        super().__init__()
+        self.gc_stats: List[Dict[str, Any]] = []
+        self.memory_snapshots: List[PerformanceSnapshot] = []
+        
+    def start_monitoring(self) -> None:
+        """Start memory monitoring."""
+        if not self.enabled:
             return
             
-        self._is_active = False
+        # Enable GC debugging
+        gc.set_debug(gc.DEBUG_STATS)
         
-        # Stop tracing
-        sys.settrace(None)
+        # Store initial snapshot
+        snapshot = self._capture_performance_snapshot({
+            'event': 'monitoring_start'
+        })
+        self.memory_snapshots.append(snapshot)
         
-        # Stop performance tracking
-        performance_tracker.stop_tracking()
+        self.logger.info("Memory monitoring started")
         
-        logger.info("Stopped code instrumentation")
-    
-    def get_execution_data(self) -> Dict:
-        """Get all collected execution data."""
-        return {
-            'call_events': [event.to_dict() for event in self.call_stack.get_call_events()],
-            'variable_snapshots': [snapshot.to_dict() for snapshot in self.variable_tracker.get_snapshots()],
-            'performance': performance_tracker.get_performance_summary()
+    def stop_monitoring(self) -> None:
+        """Stop memory monitoring."""
+        # Store final snapshot
+        snapshot = self._capture_performance_snapshot({
+            'event': 'monitoring_stop'
+        })
+        self.memory_snapshots.append(snapshot)
+        
+        # Disable GC debugging
+        gc.set_debug(0)
+        
+        self.logger.info("Memory monitoring stopped")
+        
+    def force_gc(self) -> None:
+        """Force garbage collection and record statistics."""
+        if not self.enabled:
+            return
+            
+        # Collect before stats
+        before = {
+            'counts': gc.get_count(),
+            'threshold': gc.get_threshold(),
+            'stats': gc.get_stats() if hasattr(gc, 'get_stats') else None
         }
+        
+        # Force collection
+        collected = gc.collect()
+        
+        # Collect after stats
+        after = {
+            'counts': gc.get_count(),
+            'threshold': gc.get_threshold(),
+            'stats': gc.get_stats() if hasattr(gc, 'get_stats') else None
+        }
+        
+        # Record GC event
+        gc_event = {
+            'timestamp': time.time(),
+            'collected': collected,
+            'before': before,
+            'after': after
+        }
+        self.gc_stats.append(gc_event)
+        
+        # Capture memory snapshot
+        snapshot = self._capture_performance_snapshot({
+            'event': 'gc_collect',
+            'collected': collected
+        })
+        self.memory_snapshots.append(snapshot)
+
+
+class InstrumentationManager:
+    """Manages all instrumentation components."""
     
-    def reset(self) -> None:
-        """Reset all instrumentation data."""
-        self.stop_instrumentation()
-        self.call_stack.reset()
-        self.variable_tracker.reset()
-        performance_tracker.reset()
-        self._instrumented_functions.clear()
-        self._original_functions.clear()
+    def __init__(self):
+        self.function_tracer = FunctionTracer()
+        self.variable_tracker = VariableTracker()
+        self.memory_tracker = MemoryTracker()
+        self.logger = get_logger(__name__)
+        
+    def enable_all(self) -> None:
+        """Enable all instrumentation components."""
+        self.function_tracer.enable()
+        self.variable_tracker.enable()
+        self.memory_tracker.enable()
+        self.memory_tracker.start_monitoring()
+        self.logger.info("All instrumentation components enabled")
+        
+    def disable_all(self) -> None:
+        """Disable all instrumentation components."""
+        self.function_tracer.disable()
+        self.variable_tracker.disable()
+        self.memory_tracker.stop_monitoring()
+        self.memory_tracker.disable()
+        self.logger.info("All instrumentation components disabled")
+        
+    def get_call_stack(self) -> List[CallEvent]:
+        """Get the current call stack."""
+        return list(self.function_tracer.call_stack)
+        
+    def get_variable_history(self, var_name: Optional[str] = None) -> Dict[str, List[VariableSnapshot]]:
+        """Get variable change history."""
+        if var_name:
+            return {var_name: list(self.variable_tracker.variable_history[var_name])}
+        return {k: list(v) for k, v in self.variable_tracker.variable_history.items()}
+        
+    def get_performance_data(self) -> List[PerformanceSnapshot]:
+        """Get collected performance data."""
+        return list(self.function_tracer.performance_history)
+        
+    def get_memory_snapshots(self) -> List[PerformanceSnapshot]:
+        """Get memory usage snapshots."""
+        return list(self.memory_tracker.memory_snapshots)
+        
+    def get_gc_stats(self) -> List[Dict[str, Any]]:
+        """Get garbage collection statistics."""
+        return list(self.memory_tracker.gc_stats)
+        
+    def reset_all(self) -> None:
+        """Reset all collected data."""
+        self.function_tracer.call_stack.clear()
+        self.function_tracer.performance_history.clear()
+        self.function_tracer.call_counts.clear()
+        
+        self.variable_tracker.variable_history.clear()
+        self.variable_tracker.var_snapshots.clear()
+        self.variable_tracker.tracked_vars.clear()
+        
+        self.memory_tracker.memory_snapshots.clear()
+        self.memory_tracker.gc_stats.clear()
+        
+        self.logger.info("All instrumentation data reset")
 
 
 # Global instrumentation manager instance
 instrumentation_manager = InstrumentationManager()
 
 
-# Decorator for easy function instrumentation
-def track_execution(func: Callable) -> Callable:
-    """Decorator to track function execution."""
-    return instrumentation_manager.instrument_function(func)
+def trace_function(func: Callable) -> Callable:
+    """Decorator to trace function calls."""
+    return instrumentation_manager.function_tracer.trace_function(func)
 
 
-def monkey_patch_builtins() -> None:
-    """Monkey-patch built-in functions for tracking."""
-    if not config.get('instrumentation.patch_builtins', False):
-        return
-        
-    logger.info("Monkey-patching built-in functions")
-    
-    # Track common built-in functions
-    builtins_to_track = ['print', 'len', 'range', 'enumerate', 'map', 'filter']
-    
-    for name in builtins_to_track:
-        if hasattr(builtins, name):
-            original_func = getattr(builtins, name)
-            if original_func not in instrumentation_manager._instrumented_functions:
-                try:
-                    patched_func = instrumentation_manager.instrument_function(original_func)
-                    setattr(builtins, f"_{name}_original", original_func)
-                    setattr(builtins, name, patched_func)
-                except Exception as e:
-                    logger.warning(f"Could not patch builtin {name}: {e}")
+def track_variable(name: str, value: Any) -> None:
+    """Track a variable's state change."""
+    instrumentation_manager.variable_tracker.track_variable(name, value)
+
+
+def get_instrumentation_data() -> Dict[str, Any]:
+    """Get all collected instrumentation data."""
+    return {
+        'call_stack': instrumentation_manager.get_call_stack(),
+        'variable_history': instrumentation_manager.get_variable_history(),
+        'performance_data': instrumentation_manager.get_performance_data(),
+        'memory_snapshots': instrumentation_manager.get_memory_snapshots(),
+        'gc_stats': instrumentation_manager.get_gc_stats()
+    }
