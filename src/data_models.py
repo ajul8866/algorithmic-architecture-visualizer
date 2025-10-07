@@ -1,159 +1,141 @@
-"""Data models for representing code structure and execution state."""
+# src/data_models.py
 
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
-from enum import Enum, auto
+from enum import Enum
 import uuid
 
 
 class NodeType(Enum):
-    """Enumeration of possible node types in the graph."""
-    FUNCTION = auto()
-    CLASS = auto()
-    MODULE = auto()
-    CALL = auto()
-    CONTROL_FLOW = auto()
-    ENTRY = auto()
-    EXIT = auto()
+    """Enumeration for different node types in the AST and CFG."""
+    MODULE = "module"
+    FUNCTION = "function"
+    CLASS = "class"
+    STATEMENT = "statement"
+    EXPRESSION = "expression"
+    CALL = "call"
+    IMPORT = "import"
+    VARIABLE = "variable"
+    LOOP = "loop"
+    CONDITIONAL = "conditional"
 
 
 class EdgeType(Enum):
-    """Enumeration of possible edge types in the graph."""
-    CALLS = auto()
-    DEFINES = auto()
-    CONTAINS = auto()
-    FLOWS_TO = auto()
-    RETURN_VALUE = auto()
+    """Enumeration for different relationship types between nodes."""
+    CALLS = "calls"  # Function A calls function B
+    DEFINES = "defines"  # Module defines function/class
+    USES = "uses"  # Function uses a variable
+    INHERITS = "inherits"  # Class A inherits from Class B
+    CONTAINS = "contains"  # Module contains class/function
+    FLOWS_TO = "flows_to"  # Control flow from one statement to the next
+    MODIFIES = "modifies" # Statement modifies a variable
 
 
-class GraphNode:
-    """Represents a single node in the architecture graph."""
-
-    def __init__(
-        self,
-        node_id: Optional[str] = None,
-        node_type: NodeType = NodeType.FUNCTION,
-        label: str = "",
-        metadata: Optional[Dict[str, Any]] = None
-    ):
-        self.id = node_id or str(uuid.uuid4())
-        self.type = node_type
-        self.label = label
-        self.metadata = metadata or {}
-        self.position = self.metadata.get('position', {'x': 0, 'y': 0})
-        
-    def to_dict(self) -> Dict[str, Any]:
-        """Serialize the node to a dictionary format for rendering."""
-        return {
-            'data': {
-                'id': self.id,
-                'type': self.type.name.lower(),
-                'label': self.label,
-                **self.metadata
-            },
-            'position': self.position
-        }
+@dataclass(frozen=True)
+class CodePosition:
+    """Represents a location in source code."""
+    file_path: str
+    line_no: int
+    col_offset: int
+    end_line_no: Optional[int] = None
+    end_col_offset: Optional[int] = None
 
 
-class GraphEdge:
-    """Represents a directed edge between two nodes."""
+@dataclass
+class Node:
+    """Represents a node in the AST or control flow graph."""
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    name: str = ""
+    node_type: NodeType = NodeType.STATEMENT
+    position: Optional[CodePosition] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
-    def __init__(
-        self,
-        source_id: str,
-        target_id: str,
-        edge_type: EdgeType = EdgeType.CALLS,
-        label: str = "",
-        metadata: Optional[Dict[str, Any]] = None
-    ):
-        self.id = str(uuid.uuid4())
-        self.source_id = source_id
-        self.target_id = target_id
-        self.type = edge_type
-        self.label = label
-        self.metadata = metadata or {}
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Serialize the edge to a dictionary format for rendering."""
-        return {
-            'data': {
-                'id': self.id,
-                'source': self.source_id,
-                'target': self.target_id,
-                'type': self.type.name.lower(),
-                'label': self.label,
-                **self.metadata
-            }
-        }
+    def __post_init__(self):
+        if not self.name and self.position:
+            # Generate a name based on position if not provided
+            object.__setattr__(self, 'name', f"{self.node_type.value}_{self.position.line_no}")
 
 
+@dataclass
+class Edge:
+    """Represents an edge (relationship) between two nodes."""
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    source: Node = field(repr=False) # Don't print the full node in repr
+    target: Node = field(repr=False)
+    edge_type: EdgeType = EdgeType.CALLS
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def get_source_id(self) -> str:
+        return self.source.id
+
+    def get_target_id(self) -> str:
+        return self.target.id
+
+
+@dataclass
 class Graph:
-    """Represents the complete architecture graph with nodes and edges."""
+    """A generic graph data structure for representing code architecture."""
+    nodes: Dict[str, Node] = field(default_factory=dict)
+    edges: List[Edge] = field(default_factory=list)
+    root_nodes: Set[str] = field(default_factory=set) # e.g., entry points
+    
+    def add_node(self, node: Node) -> None:
+        """Adds a node to the graph. If a node with the same ID exists, it is updated."""
+        self.nodes[node.id] = node
 
-    def __init__(self):
-        self._nodes: Dict[str, GraphNode] = {}
-        self._edges: List[GraphEdge] = []
+    def add_edge(self, edge: Edge) -> None:
+        """Adds an edge to the graph. Raises ValueError if source or target nodes don't exist."""
+        if edge.source.id not in self.nodes:
+            raise ValueError(f"Source node with ID '{edge.source.id}' does not exist in the graph.")
+        if edge.target.id not in self.nodes:
+            raise ValueError(f"Target node with ID '{edge.target.id}' does not exist in the graph.")
+        self.edges.append(edge)
 
-    def add_node(self, node: GraphNode) -> None:
-        """Adds a node to the graph."""
-        if node.id in self._nodes:
-            raise ValueError(f"Node with ID '{node.id}' already exists.")
-        self._nodes[node.id] = node
-
-    def add_edge(self, edge: GraphEdge) -> None:
-        """Adds an edge to the graph."""
-        if edge.source_id not in self._nodes:
-            raise ValueError(f"Source node '{edge.source_id}' does not exist.")
-        if edge.target_id not in self._nodes:
-            raise ValueError(f"Target node '{edge.target_id}' does not exist.")
-        self._edges.append(edge)
-
-    def get_node(self, node_id: str) -> Optional[GraphNode]:
+    def get_node(self, node_id: str) -> Optional[Node]:
         """Retrieves a node by its ID."""
-        return self._nodes.get(node_id)
+        return self.nodes.get(node_id)
 
-    def get_nodes(self) -> List[GraphNode]:
-        """Returns a list of all nodes in the graph."""
-        return list(self._nodes.values())
+    def get_outgoing_edges(self, node_id: str) -> List[Edge]:
+        """Gets all edges originating from a given node ID."""
+        return [edge for edge in self.edges if edge.source.id == node_id]
 
-    def get_edges(self) -> List[GraphEdge]:
-        """Returns a list of all edges in the graph."""
-        return list(self._edges)
+    def get_incoming_edges(self, node_id: str) -> List[Edge]:
+        """Gets all edges pointing to a given node ID."""
+        return [edge for edge in self.edges if edge.target.id == node_id]
+    
+    def to_cytoscape_format(self) -> List[Dict[str, Any]]:
+        """Converts the graph into a format suitable for Cytoscape.js."""
+        elements = []
+        for node in self.nodes.values():
+            node_data = {
+                "data": {
+                    "id": node.id,
+                    "name": node.name,
+                    "type": node.node_type.value,
+                },
+                "position": {'x': 0, 'y': 0} # Positioning will be handled by the layout
+            }
+            if node.position:
+                node_data["data"]["position"] = {
+                    "line": node.position.line_no,
+                    "file": node.position.file_path
+                }
+            if node.metadata:
+                 node_data["data"]["metadata"] = node.metadata
+            elements.append(node_data)
 
-    def to_dict(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Serializes the entire graph to a dictionary format for rendering."""
-        return {
-            'nodes': [node.to_dict() for node in self.get_nodes()],
-            'edges': [edge.to_dict() for edge in self.get_edges()]
-        }
+        for edge in self.edges:
+            edge_data = {
+                "data": {
+                    "id": edge.id,
+                    "source": edge.source.id,
+                    "target": edge.target.id,
+                    "type": edge.edge_type.value,
+                }
+            }
+            if edge.metadata:
+                edge_data["data"]["metadata"] = edge.metadata
+            elements.append(edge_data)
 
+        return elements
 
-class SystemMetrics:
-    """Data class for system resource metrics."""
-
-    def __init__(
-        self,
-        cpu_percent: float = 0.0,
-        memory_mb: float = 0.0,
-        network_io: Optional[Dict[str, int]] = None
-    ):
-        self.cpu_percent = cpu_percent
-        self.memory_mb = memory_mb
-        self.network_io = network_io or {'sent': 0, 'recv': 0}
-
-
-class ExecutionSnapshot:
-    """Represents a snapshot of the program state at a point in time."""
-
-    def __init__(
-        self,
-        timestamp: float,
-        active_call_stack: List[str],
-        variable_states: Dict[str, Any],
-        active_node_id: Optional[str] = None,
-        system_metrics: Optional[SystemMetrics] = None
-    ):
-        self.timestamp = timestamp
-        self.active_call_stack = active_call_stack
-        self.variable_states = variable_states
-        self.active_node_id = active_node_id
-        self.system_metrics = system_metrics or SystemMetrics()
