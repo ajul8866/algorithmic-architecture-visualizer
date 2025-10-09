@@ -1,286 +1,151 @@
-"""
-Web-based visualizer for the algorithmic architecture.
-
-This module provides a web interface for rendering and interacting with
-visualizations of code execution and system architecture.
-"""
+import os
 import json
-from http.server import HTTPServer, SimpleHTTPRequestHandler
-from socketserver import TCPServer
-from typing import Dict, Any, Optional, List
-import webbrowser
-import threading
-import time
-
-from .renderers import CytoscapeRenderer
+from flask import Flask, render_template, request, jsonify
+from werkzeug.utils import secure_filename
+from .ast_parser import ASTParser
+from .data_models import ProjectGraph, Node, Edge
+from .config import Config
 from .logger import get_logger
 
+logger = get_logger(__name__)
 
-class VisualizationHandler(SimpleHTTPRequestHandler):
-    """Custom HTTP request handler for serving visualizations."""
-
-    def __init__(self, *args, data: Optional[Dict[str, Any]] = None, **kwargs):
-        self.data = data or {}
-        super().__init__(*args, **kwargs)
-
-    def do_GET(self):
-        """Handle GET requests."""
-        if self.path == '/':
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            html_content = self._generate_html()
-            self.wfile.write(html_content.encode())
-        elif self.path == '/data':
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            json_data = json.dumps(self.data)
-            self.wfile.write(json_data.encode())
+def create_app():
+    app = Flask(__name__)
+    app.config.from_object(Config)
+    
+    # Create upload folder if it doesn't exist
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+    
+    def allowed_file(filename):
+        return '.' in filename and \
+               filename.rsplit('.', 1)[1].lower() in {'py'}
+    
+    @app.route('/')
+    def index():
+        return render_template('index.html')
+    
+    @app.route('/parse', methods=['POST'])
+    def parse_code():
+        if 'file' in request.files:
+            file = request.files['file']
+            if file.filename == '':
+                return jsonify({'error': 'No file selected'}), 400
+            
+            if file and allowed_file(file.filename):
+                filename = secure_filename(file.filename)
+                filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+                file.save(filepath)
+                
+                try:
+                    parser = ASTParser(filepath)
+                    ast_data = parser.parse()
+                    control_flow = parser.build_control_flow_graph()
+                    
+                    # Build project graph
+                    project_graph = ProjectGraph()
+                    
+                    # Add nodes for each function/class
+                    for item in ast_data:
+                        if item['type'] in ['function', 'class']:
+                            node = Node(
+                                id=item['name'],
+                                type=item['type'],
+                                data={
+                                    'name': item['name'],
+                                    'file': filename,
+                                    'start_line': item['line'],
+                                    'end_line': item['end_line'],
+                                    'ast': item
+                                }
+                            )
+                            project_graph.add_node(node)
+                    
+                    # Add edges for control flow
+                    for flow in control_flow:
+                        if 'source' in flow and 'target' in flow:
+                            edge = Edge(
+                                id=f"{flow['source']}-{flow['target']}",
+                                source=flow['source'],
+                                target=flow['target'],
+                                type=flow.get('type', 'control_flow')
+                            )
+                            project_graph.add_edge(edge)
+                    
+                    return jsonify(project_graph.to_dict())
+                    
+                except Exception as e:
+                    logger.error(f"Error parsing file {filename}: {str(e)}")
+                    return jsonify({'error': str(e)}), 500
+                finally:
+                    # Clean up uploaded file
+                    if os.path.exists(filepath):
+                        os.remove(filepath)
+            else:
+                return jsonify({'error': 'Invalid file type. Please upload a Python file (.py)'}), 400
+        
+        elif 'code' in request.form:
+            code = request.form['code']
+            if not code.strip():
+                return jsonify({'error': 'No code provided'}), 400
+            
+            try:
+                # Create a temporary file with the code
+                temp_file = os.path.join(app.config['UPLOAD_FOLDER'], 'temp_code.py')
+                with open(temp_file, 'w') as f:
+                    f.write(code)
+                
+                parser = ASTParser(temp_file)
+                ast_data = parser.parse()
+                control_flow = parser.build_control_flow_graph()
+                
+                # Build project graph
+                project_graph = ProjectGraph()
+                
+                # Add nodes for each function/class
+                for item in ast_data:
+                    if item['type'] in ['function', 'class']:
+                        node = Node(
+                            id=item['name'],
+                            type=item['type'],
+                            data={
+                                'name': item['name'],
+                                'file': 'temp_code.py',
+                                'start_line': item['line'],
+                                'end_line': item['end_line'],
+                                'ast': item
+                            }
+                        )
+                        project_graph.add_node(node)
+                
+                # Add edges for control flow
+                for flow in control_flow:
+                    if 'source' in flow and 'target' in flow:
+                        edge = Edge(
+                            id=f"{flow['source']}-{flow['target']}",
+                            source=flow['source'],
+                            target=flow['target'],
+                            type=flow.get('type', 'control_flow')
+                        )
+                        project_graph.add_edge(edge)
+                
+                return jsonify(project_graph.to_dict())
+                
+            except Exception as e:
+                logger.error(f"Error parsing code: {str(e)}")
+                return jsonify({'error': str(e)}), 500
+            finally:
+                # Clean up temporary file
+                if os.path.exists(temp_file):
+                    os.remove(temp_file)
         else:
-            super().do_GET()
+            return jsonify({'error': 'No file or code provided'}), 400
+    
+    @app.route('/visualize')
+    def visualize():
+        return render_template('visualize.html')
+    
+    return app
 
-    def _generate_html(self) -> str:
-        """Generate the HTML content for the visualization."""
-        return '''<!DOCTYPE html>
-<html>
-<head>
-    <title>Algorithmic Architecture Visualizer</title>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.21.0/cytoscape.min.js"></script>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            margin: 0;
-            padding: 0;
-            display: flex;
-            flex-direction: column;
-            height: 100vh;
-        }
-        #header {
-            background-color: #f8f9fa;
-            padding: 10px;
-            border-bottom: 1px solid #dee2e6;
-        }
-        #controls {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 10px;
-        }
-        #controls button {
-            padding: 5px 10px;
-            border: 1px solid #ced4da;
-            border-radius: 3px;
-            background-color: #e9ecef;
-            cursor: pointer;
-        }
-        #controls button:hover {
-            background-color: #dee2e6;
-        }
-        #content {
-            display: flex;
-            flex: 1;
-        }
-        #cy {
-            flex: 1;
-            border: 1px solid #dee2e6;
-        }
-        #info {
-            width: 300px;
-            padding: 10px;
-            background-color: #f8f9fa;
-            border-left: 1px solid #dee2e6;
-            overflow-y: auto;
-        }
-        #info h3 {
-            margin-top: 0;
-            margin-bottom: 10px;
-        }
-        #info p {
-            margin: 5px 0;
-        }
-        #status {
-            margin-top: 10px;
-            padding: 5px 10px;
-            background-color: #e9ecef;
-            border-radius: 3px;
-            text-align: center;
-        }
-    </style>
-</head>
-<body>
-    <div id="header">
-        <h1>Algorithmic Architecture Visualizer</h1>
-        <div id="controls">
-            <button id="reset-btn">Reset View</button>
-            <button id="fit-btn">Fit to Screen</button>
-            <button id="layout-btn">Change Layout</button>
-        </div>
-        <div id="status">Loading visualization data...</div>
-    </div>
-    <div id="content">
-        <div id="cy"></div>
-        <div id="info">
-            <h3>Node Information</h3>
-            <div id="node-info">
-                <p>Click on a node to view its details.</p>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        // Fetch visualization data
-        fetch('/data')
-            .then(response => response.json())
-            .then(data => {
-                document.getElementById('status').textContent = 'Visualization loaded successfully';
-                initializeVisualization(data);
-            })
-            .catch(error => {
-                console.error('Error fetching visualization data:', error);
-                document.getElementById('status').textContent = 'Error loading visualization data';
-            });
-
-        function initializeVisualization(data) {
-            const cy = cytoscape({
-                container: document.getElementById('cy'),
-                elements: data.elements,
-                style: data.style,
-                layout: {
-                    name: 'breadthfirst',
-                    directed: true,
-                    padding: 10
-                }
-            });
-
-            // Node click event
-            cy.on('tap', 'node', function(evt) {
-                const node = evt.target;
-                const nodeData = node.data();
-                updateNodeInfo(nodeData);
-            });
-
-            // Reset button
-            document.getElementById('reset-btn').addEventListener('click', function() {
-                cy.reset();
-            });
-
-            // Fit button
-            document.getElementById('fit-btn').addEventListener('click', function() {
-                cy.fit();
-            });
-
-            // Layout button
-            let layoutIndex = 0;
-            const layouts = ['breadthfirst', 'circle', 'grid', 'cose'];
-            document.getElementById('layout-btn').addEventListener('click', function() {
-                layoutIndex = (layoutIndex + 1) % layouts.length;
-                cy.layout({
-                    name: layouts[layoutIndex],
-                    directed: true,
-                    padding: 10
-                }).run();
-            });
-
-            function updateNodeInfo(nodeData) {
-                const infoDiv = document.getElementById('node-info');
-                let infoHTML = `<p><strong>Name:</strong> ${nodeData.id}</p>`;
-                
-                if (nodeData.type) {
-                    infoHTML += `<p><strong>Type:</strong> ${nodeData.type}</p>`;
-                }
-                
-                if (nodeData.line) {
-                    infoHTML += `<p><strong>Line:</strong> ${nodeData.line}</p>`;
-                }
-                
-                if (nodeData.col) {
-                    infoHTML += `<p><strong>Column:</strong> ${nodeData.col}</p>`;
-                }
-                
-                if (nodeData.code) {
-                    infoHTML += `<p><strong>Code:</strong> <code>${nodeData.code}</code></p>`;
-                }
-                
-                if (nodeData.docstring) {
-                    infoHTML += `<p><strong>Documentation:</strong> ${nodeData.docstring}</p>`;
-                }
-                
-                infoDiv.innerHTML = infoHTML;
-            }
-        }
-    </script>
-</body>
-</html>'''
-
-
-class WebVisualizer:
-    """Web-based visualizer for code execution and architecture."""
-
-    def __init__(self, host: str = 'localhost', port: int = 8000):
-        """
-        Initialize the web visualizer.
-
-        Args:
-            host: Host address to bind to
-            port: Port number to bind to
-        """
-        self.host = host
-        self.port = port
-        self.server = None
-        self.logger = get_logger(__name__)
-
-    def visualize(self, data: Dict[str, Any], open_browser: bool = True) -> None:
-        """
-        Start the web server and visualize the data.
-
-        Args:
-            data: Data to visualize
-            open_browser: Whether to open a browser automatically
-        """
-        self.logger.info(f"Starting web server at http://{self.host}:{self.port}")
-
-        # Create a custom handler with data
-        handler = lambda *args, **kwargs: VisualizationHandler(*args, data=data, **kwargs)
-
-        try:
-            self.server = HTTPServer((self.host, self.port), handler)
-            
-            # Start server in a separate thread
-            server_thread = threading.Thread(target=self.server.serve_forever)
-            server_thread.daemon = True
-            server_thread.start()
-            
-            if open_browser:
-                webbrowser.open(f"http://{self.host}:{self.port}")
-                
-            self.logger.info(f"Web server started. Open http://{self.host}:{self.port} in your browser.")
-        except Exception as e:
-            self.logger.error(f"Failed to start web server: {e}")
-            if self.server:
-                self.server.server_close()
-                self.server = None
-
-    def visualize_from_renderer(self, renderer: CytoscapeRenderer, open_browser: bool = True) -> None:
-        """
-        Visualize data from a renderer.
-
-        Args:
-            renderer: The renderer to get data from
-            open_browser: Whether to open a browser automatically
-        """
-        data = renderer.get_data()
-        self.visualize(data, open_browser)
-
-    def stop(self) -> None:
-        """Stop the web server."""
-        if self.server:
-            self.logger.info("Stopping web server")
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.stop()
+if __name__ == '__main__':
+    app = create_app()
+    app.run(debug=True)

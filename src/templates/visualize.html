@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Code Visualization - Algorithmic Architecture Visualizer</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0-alpha1/dist/css/bootstrap.min.css" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.21.0/cytoscape.min.js"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f8f9fa;
+        }
+        #cy {
+            width: 100%;
+            height: 600px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            background-color: #fff;
+        }
+        .container-fluid {
+            padding: 15px;
+        }
+        .card {
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+            margin-bottom: 20px;
+            border: none;
+        }
+        .card-header {
+            background-color: #0d6efd;
+            color: white;
+            font-weight: 500;
+        }
+        .btn-primary {
+            background-color: #0d6efd;
+            border-color: #0d6efd;
+        }
+        .btn-primary:hover {
+            background-color: #0b5ed7;
+            border-color: #0a58ca;
+        }
+        .logo {
+            max-width: 100px;
+        }
+        .nav-link {
+            color: #0d6efd;
+        }
+        .nav-link:hover {
+            color: #0a58ca;
+        }
+        .code-display {
+            background-color: #f8f9fa;
+            border: 1px solid #e9ecef;
+            border-radius: 5px;
+            padding: 15px;
+            font-family: 'Consolas', 'Monaco', monospace;
+            font-size: 14px;
+            white-space: pre-wrap;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .detail-item {
+            margin-bottom: 10px;
+        }
+        .detail-label {
+            font-weight: bold;
+        }
+        .controls {
+            margin-bottom: 15px;
+        }
+        .sidebar {
+            height: 600px;
+            overflow-y: auto;
+        }
+    </style>
+</head>
+<body>
+    <div class="container-fluid">
+        <div class="row mb-3">
+            <div class="col-md-12">
+                <nav class="navbar navbar-expand-lg navbar-light bg-light rounded">
+                    <div class="container-fluid">
+                        <a class="navbar-brand" href="/">
+                            <svg class="logo me-2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                                <circle cx="50" cy="50" r="45" fill="#0d6efd" />
+                                <path d="M30,30 L70,30 L70,70 L30,70 Z M40,40 L60,40 L60,60 L40,60 Z M25,25 L75,25 L75,75 L25,75 Z" 
+                                    fill="white" stroke="white" stroke-width="2" />
+                            </svg>
+                            Algorithmic Architecture Visualizer
+                        </a>
+                        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
+                            <span class="navbar-toggler-icon"></span>
+                        </button>
+                        <div class="collapse navbar-collapse" id="navbarNav">
+                            <ul class="navbar-nav ms-auto">
+                                <li class="nav-item">
+                                    <a class="nav-link" href="/">Upload New Code</a>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+                </nav>
+            </div>
+        </div>
+        
+        <div class="row">
+            <div class="col-md-9">
+                <div class="card">
+                    <div class="card-header">
+                        <h5 class="mb-0">Code Architecture Visualization</h5>
+                    </div>
+                    <div class="card-body">
+                        <div class="controls">
+                            <div class="btn-group" role="group" aria-label="Graph Controls">
+                                <button type="button" class="btn btn-outline-primary" id="fit-btn">Fit Graph</button>
+                                <button type="button" class="btn btn-outline-primary" id="reset-btn">Reset View</button>
+                                <button type="button" class="btn btn-outline-primary" id="layout-btn">Change Layout</button>
+                            </div>
+                        </div>
+                        <div id="cy"></div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="col-md-3">
+                <div class="card sidebar">
+                    <div class="card-header">
+                        <h6 class="mb-0">Node Details</h6>
+                    </div>
+                    <div class="card-body" id="node-details">
+                        <p class="text-muted">Click on a node to view details</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <div class="row mt-3">
+            <div class="col-md-12">
+                <div class="card">
+                    <div class="card-header">
+                        <h6 class="mb-0">Node Code</h6>
+                    </div>
+                    <div class="card-body">
+                        <div id="code-display" class="code-display">Select a node to view its code</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0-alpha1/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+        // Get graph data from localStorage
+        const graphData = JSON.parse(localStorage.getItem('graphData'));
+        if (!graphData) {
+            alert('No graph data found. Please analyze a file first.');
+            window.location.href = '/';
+        }
+        
+        // Convert our data format to Cytoscape.js format
+        const elements = {
+            nodes: graphData.nodes.map(node => ({
+                data: {
+                    id: node.id,
+                    name: node.data.name,
+                    type: node.type,
+                    file: node.data.file,
+                    start_line: node.data.start_line,
+                    end_line: node.data.end_line,
+                    ast: node.data.ast
+                }
+            })),
+            edges: graphData.edges.map(edge => ({
+                data: {
+                    id: edge.id,
+                    source: edge.source,
+                    target: edge.target,
+                    type: edge.type
+                }
+            }))
+        };
+        
+        // Initialize Cytoscape
+        const cy = cytoscape({
+            container: document.getElementById('cy'),
+            elements: elements,
+            style: [
+                {
+                    selector: 'node',
+                    style: {
+                        'background-color': function(ele) {
+                            return ele.data('type') === 'function' ? '#0d6efd' : '#6c757d';
+                        },
+                        'label': 'data(name)',
+                        'text-valign': 'center',
+                        'text-halign': 'center',
+                        'color': 'white',
+                        'width': '60px',
+                        'height': '60px',
+                        'shape': function(ele) {
+                            return ele.data('type') === 'function' ? 'ellipse' : 'rectangle';
+                        },
+                        'border-width': 2,
+                        'border-color': '#ffffff'
+                    }
+                },
+                {
+                    selector: 'edge',
+                    style: {
+                        'width': 2,
+                        'line-color': '#0d6efd',
+                        'target-arrow-color': '#0d6efd',
+                        'target-arrow-shape': 'triangle',
+                        'curve-style': 'bezier',
+                        'label': 'data(type)',
+                        'font-size': '10px',
+                        'color': '#0d6efd'
+                    }
+                },
+                {
+                    selector: 'node:selected',
+                    style: {
+                        'background-color': '#ffc107',
+                        'border-width': 3,
+                        'border-color': '#ff9800'
+                    }
+                }
+            ],
+            layout: {
+                name: 'breadthfirst',
+                directed: true,
+                padding: 10
+            }
+        });
+        
+        // Event listeners
+        cy.on('tap', 'node', function(evt) {
+            const node = evt.target;
+            displayNodeDetails(node.data());
+        });
+        
+        cy.on('tap', function(evt) {
+            if (evt.target === cy) {
+                // Clicked on the background, deselect nodes
+                cy.elements().unselect();
+                document.getElementById('node-details').innerHTML = '<p class="text-muted">Click on a node to view details</p>';
+                document.getElementById('code-display').textContent = 'Select a node to view its code';
+            }
+        });
+        
+        // Control buttons
+        document.getElementById('fit-btn').addEventListener('click', function() {
+            cy.fit();
+        });
+        
+        document.getElementById('reset-btn').addEventListener('click', function() {
+            cy.reset();
+        });
+        
+        let currentLayout = 0;
+        const layouts = ['breadthfirst', 'circle', 'grid', 'cose'];
+        document.getElementById('layout-btn').addEventListener('click', function() {
+            currentLayout = (currentLayout + 1) % layouts.length;
+            cy.layout({
+                name: layouts[currentLayout],
+                directed: true,
+                padding: 10
+            }).run();
+        });
+        
+        // Display node details function
+        function displayNodeDetails(data) {
+            const detailsHtml = `
+                <div class="detail-item">
+                    <span class="detail-label">Name:</span> ${data.name}
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">Type:</span> ${data.type}
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">File:</span> ${data.file}
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">Lines:</span> ${data.start_line} - ${data.end_line}
+                </div>
+            `;
+            
+            document.getElementById('node-details').innerHTML = detailsHtml;
+            
+            // For now, we'll just display a message about the code
+            // In a real implementation, you would fetch and display the actual code
+            document.getElementById('code-display').textContent = 
+                `// Code for ${data.name} (${data.type})\n// Located in ${data.file} at lines ${data.start_line}-${data.end_line}\n\n` +
+                `// Full code display would be implemented here with syntax highlighting`;
+        }
+    </script>
+</body>
+</html>
