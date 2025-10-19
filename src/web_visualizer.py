@@ -1,134 +1,183 @@
+"""Web application to serve the algorithmic architecture visualizer.
+
+This module sets up a Flask-based web server that provides endpoints for
+inputting code (pasting text or providing a URL), generating visualizations
+by orchestrating the AST parser, instrumentation, and rendering modules,
+and serving the resulting interactive web-based visualizations.
+"""
+
+import io
 import os
+import sys
 import json
-import uuid
-import threading
-from flask import Flask, render_template, request, jsonify
-from .ast_parser import ASTParser
-from .instrumentation import ExecutionTracer
-from .renderers import CytoscapeRenderer
-from .data_models import ExecutionTrace, ArchitectureGraph, ProjectMetadata
-from .performance_tracker import PerformanceTracker
-from .logger import get_logger
+import tempfile
+import shutil
+from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import urlopen
+
+from flask import Flask, request, jsonify, render_template, send_from_directory
+from werkzeug.utils import secure_filename
+
+# Import necessary modules from the same package
 from .config import Config
+from .logger import get_logger
+from .ast_parser import ASTParser
+from .renderers import CytoscapeRenderer
+from .data_models import VisualizationData
 
-logger = get_logger(__name__)
+# Initialize Flask app
+app = Flask(__name__)
+# Use a configuration object for better management
+app.config.from_object(Config)
+app.logger.addHandler(get_logger().handlers)
 
-class WebVisualizer:
-    def __init__(self, config=None):
-        self.config = config or Config()
-        self.app = Flask(
-            __name__,
-            template_folder=os.path.join(os.path.dirname(__file__), 'templates'),
-            static_folder=None
+# --- Helper Functions ---
+
+def is_github_url(url):
+    """Check if the provided URL is a valid GitHub raw file URL."""
+    try:
+        parsed = urlparse(url)
+        return parsed.netloc == 'raw.githubusercontent.com' and bool(parsed.path)
+    except (ValueError, AttributeError):
+        return False
+
+def fetch_code_from_url(url):
+    """Fetch Python code from a URL.
+
+    Args:
+        url (str): The URL pointing to the raw Python file.
+
+    Returns:
+        str: The content of the Python file.
+
+    Raises:
+        ValueError: If fetching from the URL fails.
+    """
+    try:
+        with urlopen(url, timeout=10) as response:
+            # Read content and decode, ensuring it's text
+            encoding = response.headers.get_content_charset('utf-8')
+            content = response.read().decode(encoding)
+        if not content:
+            raise ValueError("The URL returned an empty file.")
+        return content
+    except Exception as e:
+        raise ValueError(f"Could not fetch code from URL: {e}")
+
+# --- API Endpoints ---
+
+@app.route('/', methods=['GET'])
+def index():
+    """Serve the main input page."""
+    return render_template('index.html')
+
+@app.route('/visualize', methods=['GET'])
+def visualize_page():
+    """Serve the page that displays the visualization."""
+    # For now, this page expects data to be passed via a separate route.
+    # In a more complex app, we might use session or a database.
+    return render_template('visualize.html')
+
+@app.route('/api/visualize', methods=['POST'])
+def visualize_code():
+    """API endpoint to process code and return visualization data."""
+    code = None
+    temp_dir = None
+
+    try:
+        # --- 1. Input Parsing ---
+        if 'file' in request.files and request.files['file'].filename:
+            file = request.files['file']
+            filename = secure_filename(file.filename)
+            if not filename.endswith('.py'):
+                return jsonify({"error": "Invalid file type. Please upload a .py file."}), 400
+
+            # Use a temporary directory for security and isolation
+            temp_dir = tempfile.mkdtemp()
+            file_path = os.path.join(temp_dir, filename)
+            file.save(file_path)
+
+            with open(file_path, 'r', encoding='utf-8') as f:
+                code = f.read()
+
+        elif request.is_json:
+            data = request.get_json()
+            if not data or 'code' not in data and 'url' not in data:
+                return jsonify({"error": "Request body must contain 'code' or 'url' field."}), 400
+            
+            if 'url' in data:
+                url = data['url']
+                if not is_github_url(url):
+                    return jsonify({"error": "Invalid or unsupported URL. Please provide a raw GitHub URL."}), 400
+                code = fetch_code_from_url(url)
+            else:
+                code = data['code']
+
+        elif 'code' in request.form:
+            code = request.form['code']
+        
+        # Fallback check if no code was found
+        if not code:
+            return jsonify({"error": "No code provided."}), 400
+
+        # --- 2. Data Processing Pipeline ---
+        app.logger.info("Processing code to generate visualization data...")
+        
+        # Step 1: Parse the code to get the AST structure
+        parser = ASTParser(code)
+        ast_nodes = parser.get_nodes()
+        
+        # Step 2: Create the visualization data model
+        vis_data = VisualizationData(
+            ast_nodes=ast_nodes,
+            # runtime_data will be populated by the client or future endpoint
+            runtime_data=[],
+            performance_data={}
         )
-        self.app.config['SECRET_KEY'] = str(uuid.uuid4())
         
-        self.parser = ASTParser()
-        self.tracer = ExecutionTracer()
-        self.renderer = CytoscapeRenderer()
-        self.perf_tracker = PerformanceTracker()
+        # Step 3: Render the data into the Cytoscape.js format
+        renderer = CytoscapeRenderer(vis_data)
+        cytoscape_elements = renderer.render_graph()
         
-        self.execution_data = {}
-        self.project_metadata = ProjectMetadata()
+        # Step 4: Combine and prepare the JSON response
+        response_data = {
+            "elements": cytoscape_elements,
+            "source_code": code  # Send source code back for display in the UI
+        }
         
-        self.routes()
-        
-    def routes(self):
-        @self.app.route('/')
-        def index():
-            return render_template('index.html')
-            
-        @self.app.route('/visualize')
-        def visualize():
-            return render_template('visualize.html')
-            
-        @self.app.route('/api/parse', methods=['POST'])
-        def parse_code():
+        app.logger.info("Visualization data generated successfully.")
+        return jsonify(response_data)
+
+    except ValueError as e:
+        app.logger.warning(f"User input error: {str(e)}")
+        return jsonify({"error": str(e)}), 400
+    except SyntaxError as e:
+        app.logger.warning(f"Python syntax error: {str(e)}")
+        return jsonify({"error": f"Syntax error in provided code: {str(e)}"}), 400
+    except Exception as e:
+        app.logger.error(f"An unexpected error occurred: {str(e)}", exc_info=True)
+        return jsonify({"error": "An internal server error occurred."}), 500
+    finally:
+        # --- 3. Cleanup ---
+        if temp_dir and os.path.exists(temp_dir):
             try:
-                data = request.get_json()
-                if not data or 'code' not in data:
-                    return jsonify({'error': 'No code provided'}), 400
-                    
-                code = data['code']
-                self.project_metadata.code = code
-                
-                # Parse AST and build architecture graph
-                tree = self.parser.parse(code)
-                graph = self.parser.build_architecture_graph(tree)
-                
-                # Render the graph for web display
-                graph_data = self.renderer.render_graph(graph)
-                
-                return jsonify({
-                    'success': True,
-                    'graph': graph_data,
-                    'metadata': {
-                        'node_count': graph_data.get('node_count', 0),
-                        'edge_count': graph_data.get('edge_count', 0),
-                        'code_length': len(code)
-                    }
-                })
-                
-            except Exception as e:
-                logger.error(f"Error parsing code: {str(e)}")
-                return jsonify({'error': f'Error parsing code: {str(e)}'}), 500
-                
-        @self.app.route('/api/execute', methods=['POST'])
-        def execute_code():
-            try:
-                data = request.get_json()
-                if not data or 'code' not in data:
-                    return jsonify({'error': 'No code provided'}), 400
-                    
-                code = data['code']
-                
-                # Start performance tracking
-                self.perf_tracker.start_monitoring()
-                
-                # Execute the code with tracing
-                trace = self.tracer.execute_and_trace(code)
-                
-                # Get performance data
-                perf_data = self.perf_tracker.get_current_metrics()
-                
-                # Render execution trace
-                trace_data = self.renderer.render_trace(trace)
-                
-                # Store execution data for animation
-                exec_id = str(uuid.uuid4())
-                self.execution_data[exec_id] = {
-                    'trace': trace_data,
-                    'performance': perf_data
-                }
-                
-                return jsonify({
-                    'success': True,
-                    'execution_id': exec_id,
-                    'trace': trace_data,
-                    'performance': perf_data
-                })
-                
-            except Exception as e:
-                logger.error(f"Error executing code: {str(e)}")
-                return jsonify({'error': f'Error executing code: {str(e)}'}), 500
-                
-        @self.app.route('/api/animation/<exec_id>')
-        def get_animation_data(exec_id):
-            if exec_id not in self.execution_data:
-                return jsonify({'error': 'Execution not found'}), 404
-                
-            try:
-                # Return animation-ready data
-                data = self.execution_data[exec_id]
-                return jsonify({
-                    'success': True,
-                    'frames': self.renderer.create_animation_frames(data['trace']),
-                    'performance': data['performance']
-                })
-                
-            except Exception as e:
-                logger.error(f"Error getting animation data: {str(e)}")
-                return jsonify({'error': f'Error getting animation data: {str(e)}'}), 500
-                
-    def run(self, host='127.0.0.1', port=5000, debug=False):
-        self.app.run(host=host, port=port, debug=debug, threaded=True)
+                shutil.rmtree(temp_dir)
+                app.logger.debug(f"Cleaned up temporary directory: {temp_dir}")
+            except OSError as e:
+                app.logger.error(f"Error cleaning up temp dir {temp_dir}: {e}")
+
+# --- Error Handlers ---
+
+@app.errorhandler(404)
+def not_found_error(error):
+    return jsonify({"error": "Endpoint not found."}), 404
+
+@app.errorhandler(500)
+def internal_error(error):
+    return jsonify({"error": "Internal server error."}), 500
+
+if __name__ == '__main__':
+    # Note: In production, use a proper WSGI server like Gunicorn or uWSGI
+    app.logger.info(f"Starting web visualizer server on http://{Config.HOST}:{Config.PORT}")
+    app.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)
