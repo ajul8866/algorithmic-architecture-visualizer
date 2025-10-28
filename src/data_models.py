@@ -1,153 +1,107 @@
-import json
-from typing import Dict, Any, List, Optional
-from datetime import datetime
+from dataclasses import dataclass, field
+from typing import Dict, List, Any, Optional
+import uuid
+import time
 
-class Node:
-    """Represents a node in the architecture graph (e.g., a function, class, or module)."""
+from .performance_tracker import PerformanceMetrics
 
-    def __init__(self, id: str, type: str, label: str, ast_type: Optional[str] = None, 
-                 parent_id: Optional[str] = None, line: Optional[int] = None):
-        self.id = id
-        self.type = type
-        self.label = label
-        self.ast_type = ast_type
-        self.parent_id = parent_id
-        self.line = line
-        # For Cytoscape.js
-        self.data = {
-            'id': self.id,
-            'label': self.label,
-            'type': self.type,
-            'ast_type': self.ast_type,
-            'parent_id': self.parent_id,
-            'line': self.line
-        }
-        self.position = None
+@dataclass(frozen=True)
+class FunctionInfo:
+    path: str
+    name: str
+    lineno: int
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the node to a dictionary."""
-        return {'data': self.data, 'position': self.position}
+@dataclass
+class CallEvent:
+    call_id: str
+    parent_id: Optional[str]
+    function_info: FunctionInfo
+    args: Dict[str, Any]
+    kwargs: Dict[str, Any]
+    timestamp: float
+    duration_ms: Optional[float] = None
+    return_value: Optional[Any] = None
+    exception: Optional[str] = None
 
-    def __repr__(self) -> str:
-        return f"Node(id={self.id!r}, type={self.type!r}, label={self.label!r})"
+@dataclass
+class VariableChange:
+    name: str
+    old_value: Any
+    new_value: Any
+    lineno: int
 
-class Edge:
-    """Represents an edge in the architecture graph (e.g., a function call or inheritance)."""
+@dataclass
+class SystemResourceSnapshot:
+    timestamp: float
+    cpu_percent: float
+    memory_rss_mb: float
+    memory_vms_mb: float
+    num_threads: int
+    open_fds: int
 
-    def __init__(self, source: str, target: str, type: str, label: Optional[str] = None,
-                 control_flow_type: Optional[str] = None):
-        self.source = source
-        self.target = target
-        self.type = type
-        self.label = label
-        self.control_flow_type = control_flow_type
-        # For Cytoscape.js
-        self.data = {
-            'source': self.source,
-            'target': self.target,
-            'type': self.type,
-            'label': self.label,
-            'control_flow_type': self.control_flow_type
-        }
+@dataclass(frozen=True)
+class CallStackItem:
+    call_id: str
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the edge to a dictionary."""
-        return {'data': self.data}
+@dataclass
+class ExecutionSnapshot:
+    snapshot_id: str
+    trace_id: str
+    timestamp: float
+    active_call: CallEvent
+    call_stack: List[CallStackItem]
+    locals_snapshot: Dict[str, Any]
+    variable_changes: List[VariableChange]
+    system_resources: SystemResourceSnapshot
+    performance_metrics: PerformanceMetrics
 
-    def __repr__(self) -> str:
-        return f"Edge(source={self.source!r}, target={self.target!r}, type={self.type!r})"
+@dataclass
+class InstrumentationState:
+    snapshots: List[ExecutionSnapshot] = field(default_factory=list)
+    event_log: List[CallEvent] = field(default_factory=list)
+    call_stack: List[str] = field(default_factory=list)
+    current_call_id: Optional[str] = None
 
-class GraphData:
-    """Container for the nodes and edges of the architecture graph."""
+    def push_to_stack(self, call_id: str):
+        self.current_call_id = call_id
+        self.call_stack.append(call_id)
 
-    def __init__(self):
-        self.nodes: List[Node] = []
-        self.edges: List[Edge] = []
-        self.metadata: Dict[str, Any] = {
-            'generated_at': datetime.now().isoformat(),
-            'project_name': 'Untitled Project',
-            'total_nodes': 0,
-            'total_edges': 0
-        }
+    def pop_from_stack(self):
+        if self.call_stack:
+            self.call_stack.pop()
+            self.current_call_id = self.call_stack[-1] if self.call_stack else None
 
-    def add_node(self, node: Node):
-        """Adds a node to the graph."""
-        self.nodes.append(node)
-        self.metadata['total_nodes'] = len(self.nodes)
+    def add_snapshot(self, snapshot: ExecutionSnapshot):
+        self.snapshots.append(snapshot)
 
-    def add_edge(self, edge: Edge):
-        """Adds an edge to the graph."""
-        self.edges.append(edge)
-        self.metadata['total_edges'] = len(self.edges)
+    def add_event(self, event: CallEvent):
+        self.event_log.append(event)
 
-    def find_node(self, node_id: str) -> Optional[Node]:
-        """Finds a node by its ID."""
-        for node in self.nodes:
-            if node.id == node_id:
-                return node
-        return None
+    def clear_state(self):
+        self.snapshots.clear()
+        self.event_log.clear()
+        self.call_stack.clear()
+        self.current_call_id = None
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the entire graph data for JSON output."""
-        return {
-            'metadata': self.metadata,
-            'nodes': [node.to_dict() for node in self.nodes],
-            'edges': [edge.to_dict() for edge in self.edges]
-        }
+@dataclass
+class ControlFlowNode:
+    node_id: str
+    node_type: str  # 'function_call', 'loop', 'conditional', 'return', etc.
+    code: str
+    lineno: int
+    end_lineno: Optional[int] = None
+    parent_id: Optional[str] = None
+    children_ids: List[str] = field(default_factory=list)
 
-    def to_json(self) -> str:
-        """Serializes the graph data to a JSON string."""
-        return json.dumps(self.to_dict(), indent=2)
+@dataclass
+class ControlFlowGraph:
+    nodes: Dict[str, ControlFlowNode] = field(default_factory=dict)
+    entry_point_id: Optional[str] = None
 
-    def __repr__(self) -> str:
-        return (f"GraphData(nodes={len(self.nodes)}, edges={len(self.edges)}, "
-                f"project={self.metadata.get('project_name')!r})")
+    def add_node(self, node: ControlFlowNode):
+        self.nodes[node.node_id] = node
+        if self.entry_point_id is None:
+            self.entry_point_id = node.node_id
 
-class ExecutionEvent:
-    """Represents a single event during code execution."""
-
-    def __init__(self, event_type: str, node_id: str, timestamp: Optional[float] = None,
-                 call_stack: Optional[List[str]] = None, variables: Optional[Dict[str, Any]] = None):
-        self.event_type = event_type  # 'call', 'return', 'line'
-        self.node_id = node_id
-        self.timestamp = timestamp or datetime.now().timestamp()
-        self.call_stack = call_stack or []
-        self.variables = variables or {}
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the event to a dictionary."""
-        return {
-            'type': self.event_type,
-            'node_id': self.node_id,
-            'timestamp': self.timestamp,
-            'call_stack': self.call_stack,
-            'variables': self.variables
-        }
-
-    def __repr__(self) -> str:
-        return (f"ExecutionEvent(type={self.event_type!r}, node_id={self.node_id!r}, "
-                f"timestamp={self.timestamp})")
-
-
-class PerformanceSnapshot:
-    """A snapshot of system performance metrics at a point in time."""
-
-    def __init__(self, timestamp: Optional[float] = None, cpu_percent: Optional[float] = None,
-                 memory_usage_mb: Optional[float] = None, node_id: Optional[str] = None):
-        self.timestamp = timestamp or datetime.now().timestamp()
-        self.cpu_percent = cpu_percent
-        self.memory_usage_mb = memory_usage_mb
-        self.node_id = node_id
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the snapshot to a dictionary."""
-        return {
-            'timestamp': self.timestamp,
-            'cpu_percent': self.cpu_percent,
-            'memory_usage_mb': self.memory_usage_mb,
-            'node_id': self.node_id
-        }
-
-    def __repr__(self) -> str:
-        return (f"PerformanceSnapshot(timestamp={self.timestamp}, cpu={self.cpu_percent}, "
-                f"mem={self.memory_usage_mb}MB, node_id={self.node_id})")
+    def get_node(self, node_id: str) -> Optional[ControlFlowNode]:
+        return self.nodes.get(node_id)

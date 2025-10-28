@@ -1,253 +1,271 @@
-"""Provides instrumentation capabilities for tracking code execution."""
 import sys
 import inspect
-import time
+import importlib
+import functools
 import psutil
-from functools import wraps
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Any, Callable, Optional, Set
+import threading
+import time
+import uuid
+
+from .data_models import (
+    CallEvent, VariableChange, FunctionInfo, InstrumentationState,
+    ExecutionSnapshot, CallStackItem, SystemResourceSnapshot
+)
 from .logger import get_logger
 from .performance_tracker import PerformanceTracker
-from .data_models import FunctionCall, VariableState
 
 logger = get_logger(__name__)
 
-class Instrumentor:
-    """Handles the instrumentation of Python code for execution tracking."""
+class InstrumentationManager:
+    """Manages the instrumentation of Python code for execution tracking."""
 
-    def __init__(self, performance_tracker: PerformanceTracker):
-        self._tracker = performance_tracker
-        self._instrumented_modules: Dict[str, Dict[str, Any]] = {}
-        self._active_instrumentations: Dict[str, Dict] = {}
-        self._tracer_active = False
+    def __init__(self):
+        self.state = InstrumentationState()
+        self._instrumented_modules: Set[str] = set()
+        self._original_functions: Dict[str, Callable] = {}
+        self._lock = threading.Lock()
+        self._performance_tracker = PerformanceTracker()
+        self._trace_id = uuid.uuid4().hex
 
-    def start_tracing(self) -> None:
-        """Activate the system-level trace function."""
-        if self._tracer_active:
-            logger.warning("Tracing is already active. Ignoring call to start_tracing.")
-            return
-        sys.settrace(self._trace_calls)
-        self._tracer_active = True
-        logger.info("Tracing started.")
+    def start_instrumentation(self, module_name: str, target_functions: Optional[List[str]] = None):
+        """Start instrumenting a specific module or modules.
 
-    def stop_tracing(self) -> None:
-        """Deactivate the system-level trace function."""
-        if not self._tracer_active:
-            return
-        sys.settrace(None)
-        self._tracer_active = False
-        logger.info("Tracing stopped.")
-
-    def _trace_calls(self, frame, event, arg):
-        """The trace function passed to sys.settrace()."""
-        # We only care about 'call' events at the top level for now
-        if event == 'call':
-            code = frame.f_code
-            # Ignore CPython internal frames and our own instrumentation
-            if code.co_filename.startswith(('<', '[')) or 'instrumentation' in code.co_filename:
+        Args:
+            module_name: Name of the module to instrument, or '__main__' for the main module.
+            target_functions: Optional list of specific functions to instrument.
+        """
+        with self._lock:
+            if module_name in self._instrumented_modules:
+                logger.warning(f"Module {module_name} is already instrumented.")
                 return
-            
-            func_name = code.co_name
-            file_path = code.co_filename
-            line_number = code.co_firstlineno
-            parent_frame = frame.f_back
-            parent_name = parent_frame.f_code.co_name if parent_frame else 'N/A'
-            parent_file = parent_frame.f_code.co_filename if parent_frame else 'N/A'
-            
-            self._track_function_entry(
-                func_name=func_name,
-                file_path=file_path,
-                line_number=line_number,
-                parent_name=parent_name,
-                parent_file=parent_file
-            )
-            
-            # Return a local trace function to watch for returns
-            return self._trace_returns
-
-    def _trace_returns(self, frame, event, arg):
-        """Local trace function to watch for 'return' events."""
-        if event == 'return':
-            code = frame.f_code
-            func_name = code.co_name
-            file_path = code.co_filename
-            return_value = str(arg)
-
-            self._track_function_exit(
-                func_name=func_name,
-                file_path=file_path,
-                return_value=return_value
-            )
-
-    def _track_function_entry(self, func_name: str, file_path: str, line_number: int, parent_name: str, parent_file: str):
-        """Record the entry into a function."""
-        call_data = FunctionCall(
-            name=func_name,
-            file_path=file_path,
-            line_number=line_number,
-            parent=parent_name,
-            args=self._get_func_args_from_frame(sys._getframe(2)),
-            timestamp=time.time(),
-            call_stack=self._get_current_call_stack()
-        )
-        self._tracker.log_function_call(call_data)
-
-    def _track_function_exit(self, func_name: str, file_path: str, return_value: str):
-        """Record the exit from a function."""
-        self._tracker.log_function_return(func_name, file_path, return_value, time.time())
-
-    def _get_func_args_from_frame(self, frame) -> Dict[str, Any]:
-        """Extract function arguments from a given frame."""
-        args_info = inspect.getargvalues(frame)
-        args = {}
-        for arg_name in args_info.args:
-            args[arg_name] = str(args_info.locals[arg_name])
-        if args_info.keywords:
-            for k, v in args_info.locals[args_info.keywords].items():
-                args[f"**{k}"] = str(v)
-        return args
-        
-    def _get_current_call_stack(self) -> List[Tuple[str, str, int]]:
-        """Gets the current call stack as a list of (function, file, line) tuples."""
-        stack = []
-        for frame_info in inspect.stack()[3:]: # Skip self and _trace frames
-            frame = frame_info.frame
-            code = frame.f_code
-            stack.append((code.co_name, code.co_filename, frame.f_lineno))
-        return stack
-
-    def instrument_function(self, func: Callable) -> Callable:
-        """Decorator to instrument a single function."""
-        # Store original function info to enable de-instrumentation
-        func_name = f"{func.__module__}.{func.__name__}"
-        if func_name not in self._active_instrumentations:
-            self._active_instrumentations[func_name] = {
-                'original': func,
-                'wrapper': None
-            }
-
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            start_time = time.perf_counter()
-            process = psutil.Process()
-            mem_before = process.memory_info().rss
-            
-            # Log entry
-            call_data = FunctionCall(
-                name=func.__name__,
-                file_path=inspect.getfile(func),
-                line_number=func.__code__.co_firstlineno,
-                args={**{f"arg{i}": v for i, v in enumerate(args)}, **kwargs},
-                timestamp=time.time(),
-                call_stack=self._get_current_call_stack()
-            )
-            self._tracker.log_function_call(call_data)
 
             try:
-                result = func(*args, **kwargs)
-                
-                # Log variable state before return
-                local_vars = {}
-                caller_frame = inspect.currentframe().f_back
-                if caller_frame:
-                    for name, val in caller_frame.f_locals.items():
-                        if not name.startswith('__'):
-                            local_vars[name] = str(val)
-                    self._tracker.log_variable_state(VariableState(
-                        scope=func.__name__,
-                        variables=local_vars,
-                        timestamp=time.time()
-                    ))
-                
-                # Log successful exit
-                self._tracker.log_function_return(func.__name__, inspect.getfile(func), str(result), time.time())
-                return result
-
+                module = importlib.import_module(module_name) if module_name != '__main__' else sys.modules['__main__']
+                self._instrument_module(module, target_functions)
+                self._instrumented_modules.add(module_name)
+                self._performance_tracker.start_tracking()
+                logger.info(f"Successfully instrumented module: {module_name}")
+            except ImportError as e:
+                logger.error(f"Failed to import module {module_name}: {e}")
             except Exception as e:
-                # Log exception
-                self._tracker.log_function_return(func.__name__, inspect.getfile(func), f"Exception: {e}", time.time())
-                raise
-            finally:
-                end_time = time.perf_counter()
-                mem_after = process.memory_info().rss
-                self._tracker.log_resource_usage(func.__name__, end_time - start_time, mem_after - mem_before)
+                logger.error(f"Failed to instrument module {module_name}: {e}")
 
-        # Store the created wrapper
-        self._active_instrumentations[func_name]['wrapper'] = wrapper
-        return wrapper
-
-    def uninstrument_function(self, func_name: str) -> bool:
-        """Restores a previously instrumented function to its original state."""
-        if func_name in self._active_instrumentations:
-            # This is tricky. Replacing functions in other modules is complex.
-            # For now, we just remove it from our registry.
-            # A more robust solution might involve weakrefs or direct module manipulation.
-            del self._active_instrumentations[func_name]
-            logger.info(f"Un-instrumented function: {func_name}")
-            return True
-        return False
-
-    def instrument_module(self, module_name: str, only_functions: bool = True) -> None:
-        """Instruments all functions in a given module."""
-        try:
-            module = sys.modules[module_name]
-        except KeyError:
-            logger.error(f"Module '{module_name}' not found. Cannot instrument.")
-            return
-
-        if module_name in self._instrumented_modules:
-            logger.warning(f"Module '{module_name}' is already instrumented.")
-            return
+    def stop_instrumentation(self):
+        """Stop instrumentation and restore all patched functions."""
+        with self._lock:
+            logger.info("Stopping instrumentation and restoring original functions...")
+            for func_path, original_func in self._original_functions.items():
+                try:
+                    module_name, func_name = func_path.rsplit('.', 1)
+                    module = sys.modules.get(module_name)
+                    if module:
+                        setattr(module, func_name, original_func)
+                except Exception as e:
+                    logger.error(f"Could not restore function {func_path}: {e}")
             
-        instrumented_count = 0
+            self._original_functions.clear()
+            self._instrumented_modules.clear()
+            self.state.clear_state()
+            self._performance_tracker.stop_tracking()
+            logger.info("Instrumentation stopped.")
+
+    def get_execution_snapshots(self) -> List[ExecutionSnapshot]:
+        """Return all collected execution snapshots."""
+        with self._lock:
+            return self.state.snapshots
+
+    def _instrument_module(self, module: Any, target_functions: Optional[List[str]] = None):
+        """Recursively instrument functions and classes within a module."""
         for name, obj in inspect.getmembers(module):
-            if only_functions:
-                if inspect.isfunction(obj) and obj.__module__ == module_name:
-                    setattr(module, name, self.instrument_function(obj))
-                    instrumented_count += 1
-            elif inspect.isfunction(obj) or inspect.isclass(obj):
-                # This is more complex - requires iterating over class methods too
-                pass # Placeholder for future class-level instrumentation
+            # Skip private members and modules
+            if name.startswith('_') or inspect.ismodule(obj):
+                continue
 
-        self._instrumented_modules[module_name] = module.__dict__.copy()
-        logger.info(f"Instrumented module '{module_name}'. {instrumented_count} functions patched.")
+            # If target_functions is specified, only instrument those
+            if target_functions and name not in target_functions:
+                continue
 
-    def uninstrument_module(self, module_name: str) -> None:
-        """Restores all instrumented functions in a given module."""
-        if module_name not in self._instrumented_modules:
-            logger.warning(f"Module '{module_name}' was not instrumented. Cannot uninstrument.")
+            if inspect.isfunction(obj):
+                self._patch_function(module, name)
+            elif inspect.isclass(obj):
+                self._instrument_class(obj)
+
+    def _instrument_class(self, cls: type):
+        """Instrument methods of a class."""
+        for name, method in inspect.getmembers(cls, predicate=inspect.isfunction):
+            if not name.startswith('_'):
+                self._patch_function(cls, name)
+
+    def _patch_function(self, owner: Any, func_name: str):
+        """Patch a single function with the instrumentation wrapper."""
+        original_func = getattr(owner, func_name)
+        if inspect.ismethod(original_func) or not inspect.isfunction(original_func):
             return
+
+        # Avoid re-instrumenting
+        if hasattr(original_func, '_instrumented'):
+            return
+
+        func_path = f"{owner.__name__}.{func_name}" if inspect.isclass(owner) else f"{owner.__name__}.{func_name}"
+        if owner.__name__ == "__main__":
+            func_path = f"__main__.{func_name}"
+
+        @functools.wraps(original_func)
+        def wrapper(*args, **kwargs):
+            return self._instrumented_function_wrapper(original_func, func_path, *args, **kwargs)
+
+        # Mark and store the original function
+        wrapper._instrumented = True
+        self._original_functions[func_path] = original_func
+        setattr(owner, func_name, wrapper)
+
+    def _instrumented_function_wrapper(self, original_func: Callable, func_path: str, *args, **kwargs):
+        """The actual wrapper that tracks function execution."""
+        call_id = uuid.uuid4().hex
+        parent_id = self.state.current_call_id
         
-        module = sys.modules[module_name]
-        original_module_dict = self._instrumented_modules[module_name]
+        # Get function info
+        func_info = FunctionInfo(
+            path=func_path,
+            name=original_func.__name__,
+            lineno=inspect.getsourcelines(original_func)[1]
+        )
         
-        # Find members that were changed and restore them
-        for name, original_obj in original_module_dict.items():
-            if hasattr(module, name):
-                current_obj = getattr(module, name)
-                if current_obj is not original_obj:
-                    setattr(module, name, original_obj)
+        # Track initial local variables
+        frame = inspect.currentframe()
+        try:
+            # Go up the stack to find the original function's frame
+            caller_frame = frame.f_back.f_back
+            if caller_frame:
+                initial_locals = {k: self._serialize_value(v) for k, v in caller_frame.f_locals.items()}
+            else:
+                initial_locals = {}
+        finally:
+            del frame
 
-        del self._instrumented_modules[module_name]
-        logger.info(f"Un-instrumented module '{module_name}'.")
+        # Create call event
+        call_event = CallEvent(
+            call_id=call_id,
+            parent_id=parent_id,
+            function_info=func_info,
+            args={f"arg_{i}": self._serialize_value(arg) for i, arg in enumerate(args)},
+            kwargs={k: self._serialize_value(v) for k, v in kwargs.items()},
+            timestamp=time.time()
+        )
 
-# Global instance for easy access
-_instrumentor_instance: Optional[Instrumentor] = None
+        # Push to call stack and create snapshot
+        with self._lock:
+            self.state.push_to_stack(call_id)
+            snapshot = self._create_snapshot(call_event, initial_locals)
+            self.state.add_snapshot(snapshot)
 
-def get_instrumentor() -> Optional[Instrumentor]:
-    """Retrieves the singleton Instrumentor instance."""
-    return _instrumentor_instance
+        # Execute the original function
+        start_time = time.perf_counter()
+        result = None
+        exception = None
+        try:
+            result = original_func(*args, **kwargs)
+            return result
+        except Exception as e:
+            exception = e
+            raise
+        finally:
+            duration = time.perf_counter() - start_time
+            
+            # Create return event and final snapshot
+            return_event = CallEvent(
+                call_id=call_id,
+                parent_id=parent_id,
+                function_info=func_info,
+                args=call_event.args,
+                kwargs=call_event.kwargs,
+                return_value=self._serialize_value(result) if exception is None else None,
+                exception=str(type(exception).__name__) if exception else None,
+                timestamp=time.time(),
+                duration_ms=duration * 1000
+            )
 
-def initialize_instrumentor(performance_tracker: PerformanceTracker) -> Instrumentor:
-    """Initializes the global Instrumentor instance."""
-    global _instrumentor_instance
-    if _instrumentor_instance is None:
-        _instrumentor_instance = Instrumentor(performance_tracker)
-        logger.info("Instrumentor initialized.")
-    return _instrumentor_instance
+            # Track final locals and variable changes
+            final_locals = {}
+            changes: List[VariableChange] = []
+            frame = inspect.currentframe()
+            try:
+                caller_frame = frame.f_back.f_back
+                if caller_frame:
+                    final_locals = {k: self._serialize_value(v) for k, v in caller_frame.f_locals.items()}
+                    for var_name, val in final_locals.items():
+                        if var_name in initial_locals and initial_locals[var_name] != val:
+                            changes.append(VariableChange(
+                                name=var_name,
+                                old_value=initial_locals[var_name],
+                                new_value=val,
+                                lineno=-1 # Can't easily determine line of change
+                            ))
+            finally:
+                del frame
+                
+            with self._lock:
+                # Add return event to history
+                self.state.add_event(return_event)
+                # Create snapshot with return info
+                snapshot = self._create_snapshot(return_event, final_locals, changes)
+                self.state.add_snapshot(snapshot)
+                # Pop from call stack
+                self.state.pop_from_stack()
 
-def track_execution(func: Callable) -> Callable:
-    """Convenient decorator for the global instrumentor instance."""
-    instrumentor = get_instrumentor()
-    if instrumentor is None:
-        raise RuntimeError("Instrumentor has not been initialized. Call initialize_instrumentor first.")
-    return instrumentor.instrument_function(func)
+    def _create_snapshot(
+        self,
+        event: CallEvent,
+        locals_snapshot: Dict[str, Any],
+        changes: Optional[List[VariableChange]] = None
+    ) -> ExecutionSnapshot:
+        """Create a complete execution snapshot at a point in time."""
+        call_stack = [
+            CallStackItem(call_id=call_id) for call_id in self.state.call_stack
+        ]
+        
+        perf_data = self._performance_tracker.get_current_metrics()
+        process = psutil.Process()
+        resource_snapshot = SystemResourceSnapshot(
+            timestamp=time.time(),
+            cpu_percent=process.cpu_percent(),
+            memory_rss_mb=process.memory_info().rss / (1024 * 1024),
+            memory_vms_mb=process.memory_info().vms / (1024 * 1024),
+            num_threads=process.num_threads(),
+            open_fds=process.num_fds() if hasattr(process, 'num_fds') else 0,
+        )
+
+        return ExecutionSnapshot(
+            snapshot_id=uuid.uuid4().hex,
+            trace_id=self._trace_id,
+            timestamp=event.timestamp,
+            active_call=event,
+            call_stack=call_stack,
+            locals_snapshot=locals_snapshot,
+            variable_changes=changes or [],
+            system_resources=resource_snapshot,
+            performance_metrics=perf_data
+        )
+
+    def _serialize_value(self, value: Any) -> Any:
+        """Serialize a value for storage, handling complex types gracefully."""
+        if value is None:
+            return None
+        if isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, (list, tuple)):
+            return f"[{type(value).__name__} of length {len(value)}]"
+        if isinstance(value, dict):
+            return f"{type(value).__name__} with {len(value)} items"
+        if isinstance(value, set):
+            return f"{type(value).__name__} with {len(value)} items"
+        return f"<{type(value).__module__}.{type(value).__name__} object at hex(id(value))>"
+
+    def clear_snapshots(self):
+        """Clear all stored snapshots and events."""
+        with self._lock:
+            self.state.clear_state()
+
+# Singleton instance for easy access
+instrumentation_manager = InstrumentationManager()
