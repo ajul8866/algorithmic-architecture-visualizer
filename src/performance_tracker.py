@@ -1,119 +1,92 @@
-"""Tracks and records performance metrics during code execution."""
 import threading
 import time
+import psutil
+from collections import deque
 from typing import Dict, List, Any, Optional
-from collections import defaultdict
 from .logger import get_logger
-from .data_models import FunctionCall, VariableState
 
 logger = get_logger(__name__)
 
+
 class PerformanceTracker:
-    """Records runtime events like function calls and variable changes."""
+    """
+    Tracks and correlates system resource usage with code execution.
+    """
 
-    def __init__(self):
-        # Use a list for now for simple append operations
-        self._function_calls: List[FunctionCall] = []
-        self._variable_states: List[VariableState] = []
-        
-        # Use a defaultdict to track resource usage per function
-        self._resource_usage = defaultdict(lambda: {'total_time': 0.0, 'total_memory_delta': 0, 'call_count': 0, 'return_values': []})
-        
-        self._lock = threading.Lock()
-        self._is_recording = False
-        self._start_time: Optional[float] = None
+    def __init__(self, sampling_interval: float = 0.5):
+        self.sampling_interval = sampling_interval
+        self.is_active: bool = False
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._execution_context: Dict[str, Any] = {}
+        self._timeline: deque = deque(maxlen=10000)
+        self.process = psutil.Process()
+        logger.info(f"PerformanceTracker initialized with sampling interval: {sampling_interval}s")
 
-    def start_recording(self) -> None:
-        """Starts a new recording session."""
-        with self._lock:
-            if self._is_recording:
-                logger.warning("Recording is already in progress.")
-                return
-            self.clear_data()
-            self._is_recording = True
-            self._start_time = time.time()
-            logger.info("Recording started.")
+    def start_tracking(self) -> None:
+        """Start the performance monitoring thread."""
+        if self.is_active:
+            logger.warning("Performance tracking is already active.")
+            return
 
-    def stop_recording(self) -> None:
-        """Stops the current recording session."""
-        with self._lock:
-            if not self._is_recording:
-                logger.warning("Cannot stop recording: no session is active.")
-                return
-            self._is_recording = False
-            self._start_time = None
-            logger.info("Recording stopped.")
+        logger.info("Starting performance tracking.")
+        self.is_active = True
+        self._stop_event.clear()
+        self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._monitor_thread.start()
+
+    def stop_tracking(self) -> None:
+        """Stop the performance monitoring thread."""
+        if not self.is_active:
+            logger.warning("Performance tracking is not active.")
+            return
+
+        logger.info("Stopping performance tracking.")
+        self.is_active = False
+        self._stop_event.set()
+        if self._monitor_thread and self._monitor_thread.is_alive():
+            self._monitor_thread.join(timeout=2 * self.sampling_interval)
+            if self._monitor_thread.is_alive():
+                logger.warning("Performance tracking thread did not stop in time.")
+
+    def update_context(self, **kwargs) -> None:
+        """Update the current execution context (e.g., active function, line number)."""
+        self._execution_context.update(kwargs)
+
+    def _monitor_loop(self) -> None:
+        """The main loop for the monitoring thread."""
+        while not self._stop_event.is_set():
+            start_time = time.perf_counter()
+            try:
+                timestamp = time.time()
+                cpu_percent = self.process.cpu_percent(interval=None)
+                memory_info = self.process.memory_info()
+                io_counters = self.process.io_counters()
+
+                data_point = {
+                    "timestamp": timestamp,
+                    "cpu_percent": cpu_percent,
+                    "memory_rss": memory_info.rss,
+                    "memory_vms": memory_info.vms,
+                    "io_read_bytes": io_counters.read_bytes,
+                    "io_write_bytes": io_counters.write_bytes,
+                    "context": self._execution_context.copy(),
+                }
+                self._timeline.append(data_point)
+
+                sleep_time = self.sampling_interval - (time.perf_counter() - start_time)
+                if sleep_time > 0:
+                    self._stop_event.wait(sleep_time)
+            except Exception as e:
+                logger.error(f"Error in performance monitor loop: {e}")
+                self._stop_event.wait(self.sampling_interval)
+
+    def get_data(self) -> List[Dict[str, Any]]:
+        """Return the collected performance data as a list."""
+        return list(self._timeline)
 
     def clear_data(self) -> None:
-        """Clears all recorded data from the current session."""
-        with self._lock:
-            self._function_calls.clear()
-            self._variable_states.clear()
-            self._resource_usage.clear()
-            logger.info("Performance tracker data cleared.")
-
-    def is_recording(self) -> bool:
-        """Checks if a recording session is currently active."""
-        return self._is_recording
-
-    def log_function_call(self, call_data: FunctionCall) -> None:
-        """Records a function call event."""
-        if not self.is_recording():
-            return
-        with self._lock:
-            self._function_calls.append(call_data)
-            self._resource_usage[call_data.name]['call_count'] += 1
-
-    def log_variable_state(self, state_data: VariableState) -> None:
-        """Records a change in variable state."""
-        if not self.is_recording():
-            return
-        with self._lock:
-            self._variable_states.append(state_data)
-
-    def log_resource_usage(self, func_name: str, time_elapsed: float, memory_delta: int) -> None:
-        """Records resource usage for a function execution."""
-        if not self.is_recording():
-            return
-        with self._lock:
-            usage_data = self._resource_usage[func_name]
-            usage_data['total_time'] += time_elapsed
-            usage_data['total_memory_delta'] += memory_delta
-
-    def log_function_return(self, func_name: str, file_path: str, return_value: str, timestamp: float) -> None:
-        """Records the return value of a function."""
-        if not self.is_recording():
-            return
-        with self._lock:
-            # We store a simplified record here; the full trace is reconstructed later.
-            self._resource_usage[func_name]['return_values'].append((timestamp, return_value))
-
-    def get_recorded_data(self) -> Dict[str, Any]:
-        """Retrieves all recorded data for the current session."""
-        with self._lock:
-            if self._is_recording:
-                logger.warning("Fetching data while recording is still active.")
-            return {
-                "function_calls": [call.to_dict() for call in self._function_calls],
-                "variable_states": [state.to_dict() for state in self._variable_states],
-                "resource_usage": dict(self._resource_usage),
-            }
-
-    def get_summary(self) -> Dict[str, Any]:
-        """Generates a summary of the recorded performance data."""
-        if self.is_recording():
-            return {"error": "Cannot generate summary while recording is active."}
-        
-        data = self.get_recorded_data()
-        if not data['function_calls']:
-            return {"message": "No function calls recorded."}
-            
-        total_time = sum(u['total_time'] for u in data['resource_usage'].values())
-        total_calls = sum(u['call_count'] for u in data['resource_usage'].values())
-        
-        return {
-            "total_execution_time_seconds": total_time,
-            "total_function_calls": total_calls,
-            "functions_per_second": total_calls / total_time if total_time > 0 else 0,
-            "resource_usage_by_function": data['resource_usage']
-        }
+        """Clear the stored performance data and context."""
+        self._timeline.clear()
+        self._execution_context.clear()
+        logger.info("Performance data cleared.")
