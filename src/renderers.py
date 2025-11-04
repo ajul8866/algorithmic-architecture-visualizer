@@ -1,92 +1,80 @@
-"""Renderers for visualizing code architecture and execution flow."""
+"""Renderer module for generating visualizations."""
 
 import json
 import logging
-from typing import Dict, Any, List, Optional
-
-from .data_models import ExecutionGraph, GraphNode
+from typing import Dict, Any, List
+from src.data_models import GraphNode, GraphEdge
 
 logger = logging.getLogger(__name__)
 
 
-class GraphRenderer:
-    """Base class for rendering execution graphs."""
+class CytoscapeRenderer:
+    """Renders the architecture graph using Cytoscape.js data format."""
 
-    def render(self, graph: ExecutionGraph) -> str:
-        """Render the graph to a specific format.
+    def render(self, nodes: List[GraphNode], edges: List[GraphEdge]) -> Dict[str, Any]:
+        """Renders the graph data into a Cytoscape-compatible JSON format.
         
         Args:
-            graph: The execution graph to render
+            nodes: A list of graph nodes from the parsed AST.
+            edges: A list of graph edges representing control flow.
             
         Returns:
-            String representation of the rendered graph
+            A dictionary formatted for Cytoscape.js initialization.
         """
-        raise NotImplementedError
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise TypeError("Nodes and edges must be provided as lists.")
 
+        logger.info("Rendering %d nodes and %d edges for Cytoscape.js", len(nodes), len(edges))
 
-class CytoscapeRenderer(GraphRenderer):
-    """Renderer for Cytoscape.js format."""
-
-    def render(self, graph: ExecutionGraph) -> str:
-        """Render the graph to Cytoscape.js JSON format.
+        cytoscape_nodes = self._format_nodes(nodes)
+        cytoscape_edges = self._format_edges(edges)
         
-        Args:
-            graph: The execution graph to render
-            
-        Returns:
-            JSON string compatible with Cytoscape.js
-        """
-        logger.info("Rendering graph with %d nodes and %d edges",
-                   len(graph.nodes), len(graph.edges))
+        style = self._generate_style()
+        layout = self._generate_layout()
         
-        if not graph.nodes and not graph.edges:
-            logger.warning("Attempted to render an empty graph")
-            return json.dumps({"elements": {"nodes": [], "edges": []}})
-
-        elements = {
-            "nodes": [
-                {
-                    "data": {
-                        "id": node.id,
-                        "label": node.label,
-                        "type": node.type,
-                        "code": node.code or "",
-                        "status": node.status,
-                        "execution_count": node.execution_count,
-                        "execution_time": node.execution_time
-                    }
-                }
-                for node in graph.nodes
-            ],
-            "edges": [
-                {
-                    "data": {
-                        "id": edge.id,
-                        "source": edge.source,
-                        "target": edge.target,
-                        "label": edge.label,
-                        "type": edge.type,
-                        "call_count": edge.call_count
-                    }
-                }
-                for edge in graph.edges
-            ]
-        }
-
-        style = self._get_default_style()
-        
-        layout = self._get_layout()
-
-        output = {
-            "elements": elements,
+        return {
+            "elements": cytoscape_nodes + cytoscape_edges,
             "style": style,
             "layout": layout
         }
 
-        return json.dumps(output)
+    def _format_nodes(self, nodes: List[GraphNode]) -> List[Dict[str, Any]]:
+        """Converts GraphNode objects to Cytoscape element format."""
+        formatted_nodes = []
+        for node in nodes:
+            if not isinstance(node, GraphNode):
+                logger.warning("Skipping invalid node item: %s", node)
+                continue
+            formatted_nodes.append({
+                "data": {
+                    "id": node.id,
+                    "label": node.label,
+                    "type": node.type,
+                    "details": node.metadata
+                }
+            })
+        return formatted_nodes
 
-    def _get_default_style(self) -> List[Dict[str, Any]]:
-        """Get default styling for the graph."""
+    def _format_edges(self, edges: List[GraphEdge]) -> List[Dict[str, Any]]:
+        """Converts GraphEdge objects to Cytoscape element format."""
+        formatted_edges = []
+        for edge in edges:
+            if not isinstance(edge, GraphEdge):
+                logger.warning("Skipping invalid edge item: %s", edge)
+                continue
+            formatted_edges.append({
+                "data": {
+                    "id": edge.id,
+                    "source": edge.source,
+                    "target": edge.target,
+                    "label": edge.label,
+                    "type": edge.type
+                }
+            })
+        return formatted_edges
+
+    def _generate_style(self) -> List[Dict[str, Any]]:
+        """Generates the default style for the graph visualization."""
         return [
             {
                 "selector": "node",
@@ -94,104 +82,59 @@ class CytoscapeRenderer(GraphRenderer):
                     "background-color": "#666",
                     "label": "data(label)",
                     "text-valign": "center",
+                    "text-halign": "center",
                     "color": "white",
-                    "width": "60px",
-                    "height": "60px"
+                    "width": 60,
+                    "height": 60,
+                    "font-size": "12px"
                 }
             },
             {
                 "selector": "edge",
                 "style": {
-                    "width": 3,
+                    "width": 2,
                     "line-color": "#ccc",
                     "target-arrow-color": "#ccc",
-                    "curve-style": "bezier"
+                    "target-arrow-shape": "triangle",
+                    "curve-style": "bezier",
+                    "label": "data(label)",
+                    "font-size": "10px",
+                    "color": "black"
                 }
             },
             {
                 "selector": "node[type='function']",
                 "style": {
-                    "background-color": "#6fb1fc",
-                    "shape": "rectangle"
+                    "background-color": "#0074D9"
+                }
+            },
+            {
+                "selector": "node[type='class']",
+                "style": {
+                    "background-color": "#2ECC40"
                 }
             },
             {
                 "selector": "node[type='variable']",
                 "style": {
-                    "background-color": "#f5b461",
-                    "shape": "ellipse"
-                }
-            },
-            {
-                "selector": "node[status='active']",
-                "style": {
-                    "background-color": "#ff6b6b",
-                    "border-width": 3,
-                    "border-color": "#333"
+                    "background-color": "#FF851B"
                 }
             }
         ]
 
-    def _get_layout(self) -> Dict[str, Any]:
-        """Get default layout configuration."""
+    def _generate_layout(self) -> Dict[str, Any]:
+        """Generates the default layout configuration."""
         return {
             "name": "dagre",
             "rankDir": "TB",
             "align": "UL",
             "fit": True,
             "padding": 30,
-            "spacingFactor": 1.3,
-            "nodeSep": 50,
-            "edgeSep": 10
+            "spacingFactor": 1.05,
+            "nodeRepulsion": 100000
         }
 
-
-class D3Renderer(GraphRenderer):
-    """Renderer for D3.js force-directed graph format."""
-
-    def render(self, graph: ExecutionGraph) -> str:
-        """Render the graph to D3.js JSON format.
-        
-        Args:
-            graph: The execution graph to render
-            
-        Returns:
-            JSON string compatible with D3.js
-        """
-        logger.info("Rendering graph with %d nodes and %d edges",
-                   len(graph.nodes), len(graph.edges))
-        
-        if not graph.nodes and not graph.edges:
-            logger.warning("Attempted to render an empty graph")
-            return json.dumps({"nodes": [], "links": []})
-
-        nodes = [
-            {
-                "id": node.id,
-                "label": node.label,
-                "type": node.type,
-                "code": node.code or "",
-                "status": node.status,
-                "execution_count": node.execution_count,
-                "execution_time": node.execution_time
-            }
-            for node in graph.nodes
-        ]
-
-        links = [
-            {
-                "source": edge.source,
-                "target": edge.target,
-                "value": edge.call_count,
-                "label": edge.label,
-                "type": edge.type
-            }
-            for edge in graph.edges
-        ]
-
-        output = {
-            "nodes": nodes,
-            "links": links
-        }
-
-        return json.dumps(output)
+    def render_to_json(self, nodes: List[GraphNode], edges: List[GraphEdge]) -> str:
+        """Renders the graph and returns it as a JSON string."""
+        graph_data = self.render(nodes, edges)
+        return json.dumps(graph_data, indent=2)
