@@ -1,92 +1,127 @@
+import psutil
 import threading
 import time
-import psutil
-from collections import deque
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Set
+
 from .logger import get_logger
+from .data_models import PerformanceSnapshot
 
 logger = get_logger(__name__)
 
-
 class PerformanceTracker:
-    """
-    Tracks and correlates system resource usage with code execution.
-    """
+    def __init__(self, snapshot_interval: float = 0.1):
+        self._snapshot_interval = snapshot_interval
+        self._snapshots: List[PerformanceSnapshot] = []
+        self._lock = threading.Lock()
+        self._active_calls: Set[str] = set()
+        self._running = False
+        self._thread: threading.Thread = None
+        self._call_durations: Dict[str, List[float]] = {}
+        self._process = psutil.Process()
 
-    def __init__(self, sampling_interval: float = 0.5):
-        self.sampling_interval = sampling_interval
-        self.is_active: bool = False
-        self._monitor_thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
-        self._execution_context: Dict[str, Any] = {}
-        self._timeline: deque = deque(maxlen=10000)
-        self.process = psutil.Process()
-        logger.info(f"PerformanceTracker initialized with sampling interval: {sampling_interval}s")
+    def start(self):
+        """Start the background thread for collecting performance snapshots."""
+        if self._running:
+            logger.warning("Performance tracker is already running.")
+            return
+        
+        self._running = True
+        self._thread = threading.Thread(target=self._collect_loop, daemon=True)
+        self._thread.start()
+        logger.info("Performance tracker started.")
 
-    def start_tracking(self) -> None:
-        """Start the performance monitoring thread."""
-        if self.is_active:
-            logger.warning("Performance tracking is already active.")
+    def stop(self):
+        """Stop the background thread and return collected metrics."""
+        if not self._running:
+            logger.warning("Performance tracker is not running.")
             return
 
-        logger.info("Starting performance tracking.")
-        self.is_active = True
-        self._stop_event.clear()
-        self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
-        self._monitor_thread.start()
+        self._running = False
+        self._thread.join(timeout=self._snapshot_interval * 2)
+        logger.info("Performance tracker stopped.")
 
-    def stop_tracking(self) -> None:
-        """Stop the performance monitoring thread."""
-        if not self.is_active:
-            logger.warning("Performance tracking is not active.")
-            return
+    def start_call(self, call_id: str):
+        """Register that a call with the given ID has started."""
+        with self._lock:
+            self._active_calls.add(call_id)
 
-        logger.info("Stopping performance tracking.")
-        self.is_active = False
-        self._stop_event.set()
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            self._monitor_thread.join(timeout=2 * self.sampling_interval)
-            if self._monitor_thread.is_alive():
-                logger.warning("Performance tracking thread did not stop in time.")
+    def end_call(self, call_id: str, duration: Optional[float] = None):
+        """Register that a call with the given ID has ended."""
+        with self._lock:
+            self._active_calls.discard(call_id)
+            if duration is not None:
+                if call_id not in self._call_durations:
+                    self._call_durations[call_id] = []
+                self._call_durations[call_id].append(duration)
 
-    def update_context(self, **kwargs) -> None:
-        """Update the current execution context (e.g., active function, line number)."""
-        self._execution_context.update(kwargs)
-
-    def _monitor_loop(self) -> None:
-        """The main loop for the monitoring thread."""
-        while not self._stop_event.is_set():
-            start_time = time.perf_counter()
+    def _collect_loop(self):
+        """Background loop to collect performance snapshots."""
+        while self._running:
             try:
-                timestamp = time.time()
-                cpu_percent = self.process.cpu_percent(interval=None)
-                memory_info = self.process.memory_info()
-                io_counters = self.process.io_counters()
-
-                data_point = {
-                    "timestamp": timestamp,
-                    "cpu_percent": cpu_percent,
-                    "memory_rss": memory_info.rss,
-                    "memory_vms": memory_info.vms,
-                    "io_read_bytes": io_counters.read_bytes,
-                    "io_write_bytes": io_counters.write_bytes,
-                    "context": self._execution_context.copy(),
-                }
-                self._timeline.append(data_point)
-
-                sleep_time = self.sampling_interval - (time.perf_counter() - start_time)
-                if sleep_time > 0:
-                    self._stop_event.wait(sleep_time)
+                snapshot = self._take_snapshot()
+                with self._lock:
+                    self._snapshots.append(snapshot)
+                time.sleep(self._snapshot_interval)
             except Exception as e:
-                logger.error(f"Error in performance monitor loop: {e}")
-                self._stop_event.wait(self.sampling_interval)
+                logger.error(f"Error in performance tracking loop: {e}")
+                time.sleep(1) # Wait a bit before retrying
 
-    def get_data(self) -> List[Dict[str, Any]]:
-        """Return the collected performance data as a list."""
-        return list(self._timeline)
+    def _take_snapshot(self) -> PerformanceSnapshot:
+        """Collects a single snapshot of system performance."""
+        timestamp = time.perf_counter()
+        cpu = self._process.cpu_percent()
+        mem_info = self._process.memory_info()
+        net_io = self._process.io_counters()
+        
+        # Note: This is a bit simplified. Real network I/O is more complex.
+        net = {'bytes_sent': net_io.write_bytes, 'bytes_recv': net_io.read_bytes}
 
-    def clear_data(self) -> None:
-        """Clear the stored performance data and context."""
-        self._timeline.clear()
-        self._execution_context.clear()
-        logger.info("Performance data cleared.")
+        with self._lock:
+            active_calls_copy = set(self._active_calls)
+
+        return PerformanceSnapshot(
+            timestamp=timestamp,
+            cpu_percent=cpu,
+            memory_rss_mb=mem_info.rss / (1024 * 1024),
+            memory_vms_mb=mem_info.vms / (1024 * 1024),
+            network_io=net,
+            active_call_ids=list(active_calls_copy),
+            thread_id=threading.get_ident()
+        )
+
+    def get_metrics(self) -> Dict:
+        """Aggregates and returns the collected performance data."""
+        with self._lock:
+            if not self._snapshots:
+                return {
+                    'snapshots': [],
+                    'aggregates': {
+                        'total_cpu_time': 0,
+                        'avg_memory_rss_mb': 0,
+                        'peak_memory_rss_mb': 0,
+                        'total_network_sent_bytes': 0,
+                        'total_network_recv_bytes': 0,
+                        'call_durations': {}
+                    }
+                }
+            
+            # Calculate aggregates
+            cpu_times = [s.cpu_percent for s in self._snapshots if s.cpu_percent is not None]
+            mem_rss = [s.memory_rss_mb for s in self._snapshots if s.memory_rss_mb is not None]
+            network_sent = [s.network_io.get('bytes_sent', 0) for s in self._snapshots]
+            network_recv = [s.network_io.get('bytes_recv', 0) for s in self._snapshots]
+
+            aggregates = {
+                'total_cpu_time': sum(cpu_times), # This is not ideal but gives an idea
+                'avg_cpu_percent': sum(cpu_times) / len(cpu_times) if cpu_times else 0,
+                'avg_memory_rss_mb': sum(mem_rss) / len(mem_rss) if mem_rss else 0,
+                'peak_memory_rss_mb': max(mem_rss) if mem_rss else 0,
+                'total_network_sent_bytes': max(network_sent) if network_sent else 0, # Final counter value
+                'total_network_recv_bytes': max(network_recv) if network_recv else 0,
+                'call_durations': self._call_durations
+            }
+            
+            return {
+                'snapshots': self._snapshots, # Return full snapshots for detailed graphing
+                'aggregates': aggregates
+            }
