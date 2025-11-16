@@ -4,4 +4,4 @@ A framework to generate interactive, explorable visualizations of code execution
 
 ## Updates
 
-Commit 31
+Commit 32
