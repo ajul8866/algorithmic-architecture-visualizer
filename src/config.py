@@ -1,262 +1,115 @@
-"""
-Configuration module for the algorithmic architecture visualizer.
-
-This module handles configuration settings, defaults, and validation.
-"""
+"""Configuration settings for the application."""
 
 import os
-import json
-import yaml
-from pathlib import Path
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Dict, Any, Optional, List
+from functools import lru_cache
 
-from .logger import get_logger
-
-logger = get_logger(__name__)
+# A sentinel object for 'no value provided'
+_NO_VALUE = object()
 
 
-class Config:
-    """Configuration management class."""
+def _get_bool_env(var_name: str, default: bool = False) -> bool:
+    """Retrieves a boolean value from environment variables."""
+    val = os.environ.get(var_name)
+    if not val:
+        return default
+    return val.lower() in ('1', 't', 'true', 'yes', 'y')
+
+
+def _get_int_env(var_name: str, default: int) -> int:
+    """Retrieves an integer value from environment variables."""
+    val = os.environ.get(var_name)
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        raise ValueError(f"Environment variable '{var_name}' must be an integer, but got '{val}'.")
+
+
+def _get_str_env(var_name: str, default: str) -> str:
+    """Retrieves a string value from environment variables."""
+    val = os.environ.get(var_name)
+    if val is None:
+        return default
+    return val.strip()
+
+
+def _get_list_env(var_name: str, default: List[str]) -> List[str]:
+    """Retrieves a comma-separated list from environment variables."""
+    val = os.environ.get(var_name)
+    if not val:
+        return default
+    return [item.strip() for item in val.split(',') if item.strip()]
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Centralized configuration for the application."""
+
+    # --- Core Application ---
+    APP_NAME: str = _get_str_env('AAV_APP_NAME', 'Algorithmic Architecture Visualizer')
+    LOG_LEVEL: str = _get_str_env('AAV_LOG_LEVEL', 'INFO')
+    DEBUG: bool = _get_bool_env('AAV_DEBUG', False)
+
+    # --- Web Server ---
+    WEB_HOST: str = _get_str_env('AAV_WEB_HOST', '0.0.0.0')
+    WEB_PORT: int = _get_int_env('AAV_WEB_PORT', 5000)
+    FLASK_DEBUG: bool = _get_bool_env('AAV_FLASK_DEBUG', False)
     
-    DEFAULT_CONFIG = {
-        'visualization': {
-            'layout_engine': 'cose',  # cytoscape layout algorithm
-            'node_size': 30,
-            'edge_width': 2,
-            'animation_speed': 1.0,
-            'max_nodes': 1000,
-            'highlight_active_nodes': True,
-            'show_variable_values': True,
-            'collapse_subgraphs': False
-        },
-        'instrumentation': {
-            'track_variables': True,
-            'track_call_stack': True,
-            'track_performance': True,
-            'patch_builtins': False,
-            'max_var_size': 10240,  # 10KB
-            'sampling_interval': 0.1,
-            'max_stack_depth': 50,
-            'track_threads': True
-        },
-        'performance': {
-            'memory_sampling_interval': 0.1,
-            'cpu_sampling_interval': 0.5,
-            'track_memory': True,
-            'track_cpu': False,
-            'gc_before_tracking': True
-        },
-        'web': {
-            'host': 'localhost',
-            'port': 8080,
-            'debug': False,
-            'auto_open_browser': True,
-            'websocket_port': 8081,
-            'static_files_dir': 'static',
-            'template_dir': 'templates'
-        },
-        'logging': {
-            'level': 'INFO',
-            'format': '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-            'file': 'visualizer.log',
-            'console': True
-        },
-        'ast_parsing': {
-            'include_docstrings': False,
-            'include_comments': False,
-            'resolve_imports': True,
-            'follow_symlinks': False,
-            'exclude_patterns': [
-                '*.pyc',
-                '*_pb2.py',  # Protocol buffers
-                'test_*.py',
-                '*/test/*',
-                '*/tests/*'
-            ]
-        }
-    }
+    # --- Data Storage ---
+    UPLOAD_FOLDER: str = _get_str_env('AAV_UPLOAD_FOLDER', '/tmp/aav_uploads')
+    DATA_RETENTION_HOURS: int = _get_int_env('AAV_DATA_RETENTION_HOURS', 2)
     
-    def __init__(self, config_file: Optional[str] = None):
-        """Initialize configuration.
-        
-        Args:
-            config_file: Optional path to configuration file
-        """
-        self._config = self.DEFAULT_CONFIG.copy()
-        self._config_file = config_file
-        
-        # Load configuration from file if provided
-        if config_file:
-            self.load_from_file(config_file)
-        
-        # Override with environment variables
-        self._load_from_env()
-    
-    def _load_from_env(self) -> None:
-        """Load configuration from environment variables."""
-        env_prefix = 'VISUALIZER_'
-        
-        for key, value in os.environ.items():
-            if key.startswith(env_prefix):
-                config_key = key[len(env_prefix):].lower().replace('_', '.')
-                self.set(config_key, value)
-    
-    def load_from_file(self, config_file: str) -> None:
-        """Load configuration from a file.
-        
-        Args:
-            config_file: Path to configuration file (JSON or YAML)
-        """
-        config_path = Path(config_file)
-        
-        if not config_path.exists():
-            logger.warning(f"Configuration file not found: {config_file}")
-            return
-        
-        try:
-            with open(config_path, 'r') as f:
-                if config_path.suffix.lower() in ('.yaml', '.yml'):
-                    loaded_config = yaml.safe_load(f)
-                elif config_path.suffix.lower() == '.json':
-                    loaded_config = json.load(f)
-                else:
-                    raise ValueError(f"Unsupported config file format: {config_path.suffix}")
+    # --- Instrumentation ---
+    INSTRUMENT_MODULES: List[str] = _get_list_env(
+        'AAV_INSTRUMENT_MODULES', ['src']
+    )
+    TRACE_MAX_LEN: int = _get_int_env('AAV_TRACE_MAX_LEN', 1000)
+
+    def __post_init__(self) -> None:
+        # --- Post-init validation ---
+        valid_log_levels = ['CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG']
+        if self.LOG_LEVEL.upper() not in valid_log_levels:
+            raise ValueError(
+                f"Invalid LOG_LEVEL '{self.LOG_LEVEL}'. "
+                f"Must be one of {valid_log_levels}"
+            )
+
+        if not (0 < self.WEB_PORT <= 65535):
+            raise ValueError(f"WEB_PORT must be between 1 and 65535, got {self.WEB_PORT}")
             
-            # Merge with default configuration
-            self._merge_config(loaded_config)
-            logger.info(f"Loaded configuration from {config_file}")
+        if self.TRACE_MAX_LEN <= 0:
+            raise ValueError(f"TRACE_MAX_LEN must be a positive integer, got {self.TRACE_MAX_LEN}")
             
-        except Exception as e:
-            logger.error(f"Error loading configuration: {e}")
-    
-    def _merge_config(self, loaded_config: Dict[str, Any]) -> None:
-        """Merge loaded configuration with default configuration."""
-        def merge_dict(base: Dict, update: Dict) -> None:
-            for key, value in update.items():
-                if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                    merge_dict(base[key], value)
-                else:
-                    base[key] = value
-        
-        merge_dict(self._config, loaded_config)
-    
-    def get(self, key: str, default: Any = None) -> Any:
-        """Get a configuration value.
-        
-        Args:
-            key: Configuration key (supports dot notation, e.g., 'web.port')
-            default: Default value if key not found
-        
-        Returns:
-            Configuration value or default
-        """
-        keys = key.split('.')
-        value = self._config
-        
-        try:
-            for k in keys:
-                value = value[k]
-            return value
-        except (KeyError, TypeError):
-            return default
-    
-    def set(self, key: str, value: Any) -> None:
-        """Set a configuration value.
-        
-        Args:
-            key: Configuration key (supports dot notation)
-            value: Value to set
-        """
-        keys = key.split('.')
-        config = self._config
-        
-        # Navigate to the parent of the target key
-        for k in keys[:-1]:
-            if k not in config:
-                config[k] = {}
-            config = config[k]
-        
-        # Convert string values to appropriate types
-        if isinstance(value, str):
-            value = self._convert_value(value)
-        
-        config[keys[-1]] = value
-    
-    def _convert_value(self, value: str) -> Any:
-        """Convert string value to appropriate type."""
-        # Boolean conversion
-        if value.lower() in ('true', 'false'):
-            return value.lower() == 'true'
-        
-        # Integer conversion
-        try:
-            return int(value)
-        except ValueError:
-            pass
-        
-        # Float conversion
-        try:
-            return float(value)
-        except ValueError:
-            pass
-        
-        # Return as string
-        return value
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """Get configuration as dictionary."""
-        return self._config.copy()
-    
-    def save_to_file(self, config_file: str) -> None:
-        """Save current configuration to file.
-        
-        Args:
-            config_file: Path to save configuration
-        """
-        config_path = Path(config_file)
-        
-        try:
-            with open(config_path, 'w') as f:
-                if config_path.suffix.lower() in ('.yaml', '.yml'):
-                    yaml.dump(self._config, f, default_flow_style=False, indent=2)
-                elif config_path.suffix.lower() == '.json':
-                    json.dump(self._config, f, indent=2)
-                else:
-                    raise ValueError(f"Unsupported config file format: {config_path.suffix}")
-            
-            logger.info(f"Saved configuration to {config_file}")
-            
-        except Exception as e:
-            logger.error(f"Error saving configuration: {e}")
-    
-    def validate(self) -> bool:
-        """Validate configuration values.
-        
-        Returns:
-            True if configuration is valid
-        """
-        valid = True
-        
-        # Validate web configuration
-        web_port = self.get('web.port')
-        if not isinstance(web_port, int) or web_port < 1 or web_port > 65535:
-            logger.error("Invalid web port: must be an integer between 1 and 65535")
-            valid = False
-        
-        # Validate instrumentation configuration
-        max_var_size = self.get('instrumentation.max_var_size')
-        if not isinstance(max_var_size, int) or max_var_size < 0:
-            logger.error("Invalid max_var_size: must be a non-negative integer")
-            valid = False
-        
-        # Validate performance sampling intervals
-        memory_interval = self.get('performance.memory_sampling_interval')
-        if memory_interval <= 0:
-            logger.error("memory_sampling_interval must be positive")
-            valid = False
-        
-        return valid
+        if self.DATA_RETENTION_HOURS < 0:
+            raise ValueError(f"DATA_RETENTION_HOURS cannot be negative, got {self.DATA_RETENTION_HOURS}")
 
 
-# Global configuration instance
-config = Config(os.environ.get('VISUALIZER_CONFIG'))
+@dataclass(frozen=True)
+class RendererConfig:
+    """Configuration for rendering backends."""
+    CYTOSCAPE_JS_CDN: str = 'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.21.0/cytoscape.min.js'
+    CYTOSCAPE Dagre: str = 'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js'
+    D3_JS_CDN: str = 'https://d3js.org/d3.v7.min.js'
+
+
+# --- Singleton instance for easy import ---
+# We use a cached function to ensure it's only instantiated once.
+@lru_cache(maxsize=None)
+def get_app_config() -> AppConfig:
+    """Returns the singleton AppConfig instance."""
+    return AppConfig()
+
+
+@lru_cache(maxsize=None)
+def get_renderer_config() -> RendererConfig:
+    """Returns the singleton RendererConfig instance."""
+    return RendererConfig()
+
+
+# A single, easy-to-use variable that acts as the global config object.
+# For backward compatibility, if the codebase has direct imports.
+app_config = get_app_config()
+renderer_config = get_renderer_config()

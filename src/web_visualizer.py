@@ -1,112 +1,182 @@
+"""Main web interface for the visualizer using Flask.
+
+This module provides the primary entry point for the web application,
+serving the frontend and handling API requests for visualization generation.
 """
-Flask-based web interface for the algorithmic architecture visualizer.
-"""
+
 import os
-import json
-from flask import Flask, render_template, request, jsonify, send_from_directory
+import logging
+import uuid
+from datetime import datetime
+from typing import Dict, Any, Tuple
+
+from flask import Flask, render_template, request, jsonify, flash, url_for, redirect
 from werkzeug.utils import secure_filename
-from . import logger, config
-from .controller import VisualizationController
 
-APP_ROOT = os.path.dirname(os.path.abspath(__file__))
-TEMPLATES_DIR = os.path.join(APP_ROOT, 'templates')
-STATIC_DIR = os.path.join(APP_ROOT, 'static')
+from .controller import VisualizerController
+from .data_models import Graph, ExecutionFrame, PerformanceSnapshot
+from .config import app_config
+from .logger import get_logger
 
-app = Flask(__name__, template_folder=TEMPLATES_DIR, static_folder=STATIC_DIR)
+# Initialize logger
+logger = get_logger(__name__)
+
+# Get the absolute path of the directory containing this file
+# This ensures templates are found reliably
+THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Initialize Flask App
+app = Flask(
+    __name__,
+    template_folder=os.path.join(THIS_DIR, 'templates')
+)
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
-app.config['UPLOAD_FOLDER'] = os.path.join(APP_ROOT, 'uploads')
+app.secret_key = os.urandom(24)  # Needed for flashing messages
+app.config['UPLOAD_FOLDER'] = app_config.UPLOAD_FOLDER
 
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+# Initialize controller
+controller = VisualizerController()
 
-# --- Global Controller ---
-# In a production app, this would be managed more carefully, possibly
-# with sessions or a database to store state.
-controller = VisualizationController(config.get_config())
-log = logger.setup_logger(__name__)
+
+def _render_error_page(error_message: str, status_code: int = 500) -> Tuple[str, int]:
+    """Renders a generic error page with the provided message."""
+    logger.error(f"Rendering error page: {error_message}")
+    return render_template('error.html', error=error_message), status_code
+
+
+def _handle_jsonify_error(error: Exception) -> Tuple[Dict[str, str], int]:
+    """Formats an exception into a JSON response for API endpoints."""
+    logger.error(f"API Error: {error}", exc_info=True)
+    return jsonify({"error": str(error)}), 400
+
+
+def _validate_input_text(text: str) -> None:
+    """Validates user-submitted text input for code."""
+    if not text or not text.strip():
+        raise ValueError("Input code cannot be empty.")
+    if len(text) > 10000:  # Example limit
+        raise ValueError("Input code is too long (max 10000 characters).")
+
+
+def _validate_file_upload(file) -> None:
+    """Validates the uploaded file."""
+    if file.filename == '':
+        raise ValueError("No file selected.")
+    
+    filename = secure_filename(file.filename)
+    if not filename or '.' not in filename:
+        raise ValueError("Invalid file name.")
+        
+    extension = filename.rsplit('.', 1)[1].lower()
+    if extension != 'py':
+        raise ValueError("Only Python (.py) files are allowed.")
 
 
 @app.route('/')
-def index():
-    """Renders the main page for uploading/pasting code."""
+def index() -> str:
+    """Serves the main index page."""
+    logger.info("Serving index page.")
     return render_template('index.html')
 
 
 @app.route('/visualize')
-def visualize_page():
-    """Renders the visualization page."""
+def visualize_page() -> str:
+    """Serves the visualization page where results are displayed."""
+    logger.info("Serving visualize page.")
     return render_template('visualize.html')
 
 
 @app.route('/api/visualize', methods=['POST'])
-def api_visualize():
-    """API endpoint to generate visualization data from code."""
+def api_visualize() -> Any:
+    """API endpoint to generate visualization from provided code or file."""
+    logger.info("Received request at /api/visualize")
+    
     try:
-        file_path = None
-        code_content = None
+        source_code = None
+        session_id = str(uuid.uuid4())
         
-        # Check for uploaded file
+        # --- Handle File Upload ---
         if 'file' in request.files:
             file = request.files['file']
-            if file and file.filename.endswith('.py'):
-                filename = secure_filename(file.filename)
-                file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-                file.save(file_path)
-                log.info(f"Uploaded file saved to {file_path}")
-            else:
-                return jsonify({"error": "Invalid file type. Please upload a .py file."}), 400
+            if file and file.filename != '':
+                logger.info("Processing file upload.")
+                _validate_file_upload(file)
+                source_code = file.read().decode('utf-8')
         
-        # Check for pasted code
+        # --- Handle Text Input ---
         elif 'code' in request.form:
-            code_content = request.form['code']
-            if not code_content.strip():
-                return jsonify({"error": "Pasted code is empty."}), 400
+            code_text = request.form['code']
+            logger.info("Processing text input.")
+            _validate_input_text(code_text)
+            source_code = code_text
             
-            # Create a temporary file for the pasted code
-            filename = "pasted_code.py"
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(code_content)
-            log.info(f"Pasted code saved to temporary file {file_path}")
-
         else:
-            return jsonify({"error": "No file or code provided."}), 400
-
-        # Get function name if provided
-        function_name = request.form.get('function_name')
-
-        # Run the full visualization pipeline
-        log.info(f"Generating visualization for {file_path}")
-        visualization_data = controller.generate_full_visualization(file_path, function_name)
+            raise ValueError("Request must contain a 'code' field or a 'file'.")
         
-        # Clean up the temporary uploaded file
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        # --- Generate Visualization ---
+        logger.info(f"Generating visualization for session {session_id}.")
+        result: Dict[str, Any] = controller.generate_visualization(
+            source_code=source_code, session_id=session_id
+        )
 
-        return jsonify({"status": "success", "data": visualization_data})
+        if not result or 'nodes' not in result:
+            logger.error("Controller returned an invalid or empty result.")
+            raise RuntimeError("Failed to generate visualization data.")
 
-    except FileNotFoundError as e:
-        log.error(f"File not found: {e}")
-        return jsonify({"error": str(e)}), 404
+        logger.info("Successfully generated visualization.")
+        return jsonify({"status": "success", "data": result, "session_id": session_id})
+
+    except ValueError as e:
+        return _handle_jsonify_error(e)
     except Exception as e:
-        log.error(f"An unexpected error occurred during visualization: {e}")
-        return jsonify({"error": "An internal error occurred. Please check the server logs."}), 500
+        # Catch any other unexpected errors
+        logger.critical(f"An unexpected error occurred in /api/visualize: {e}", exc_info=True)
+        return jsonify({"error": "An internal server error occurred."}), 500
 
 
-@app.route('/api/data/<path:filename>')
-def serve_data(filename):
-    """
-    This is a placeholder for a more robust data serving mechanism.
-    For large datasets, saving to a temporary file and serving it
-    might be better than passing it all in the JSON response.
-    """
-    # In a real implementation, you would generate a file with the visualization data
-    # and serve it from here.
-    # For now, this is not used as we pass data directly in the JSON response.
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+@app.route('/api/execute', methods=['POST'])
+def api_execute() -> Any:
+    """API endpoint to run a snippet and return its execution trace."""
+    logger.info("Received request at /api/execute")
+    try:
+        if 'code' not in request.form:
+            raise ValueError("Request must contain a 'code' field.")
+        
+        source_code = request.form['code']
+        _validate_input_text(source_code)
+        
+        session_id = str(uuid.uuid4())
+        logger.info(f"Generating execution trace for session {session_id}.")
+        
+        trace: list[Dict[str, Any]] = controller.run_and_trace(
+            source_code, session_id
+        )
+        
+        logger.info("Successfully generated execution trace.")
+        return jsonify({"status": "success", "trace": trace})
+
+    except (ValueError, SyntaxError) as e:
+        return _handle_jsonify_error(e)
+    except Exception as e:
+        logger.critical(f"An unexpected error occurred in /api/execute: {e}", exc_info=True)
+        return jsonify({"error": "An internal server error occurred."}), 500
+
+
+@app.errorhandler(413)
+def too_large(e) -> Tuple[str, int]:
+    """Handler for file size errors."""
+    error_message = "File is too large. The maximum size is 16MB."
+    return _render_error_page(error_message, 413)
+
+
+@app.errorhandler(500)
+def internal_error(e) -> Tuple[str, int]:
+    """Handler for general server errors."""
+    error_message = "An internal server error occurred. Please try again later."
+    return _render_error_page(error_message, 500)
 
 
 if __name__ == '__main__':
-    # Note: Flask's development server is not suitable for production.
-    # Use a production WSGI server like gunicorn or uWSGI.
-    debug_mode = config.get_config().get('FLASK_DEBUG', False)
-    app.run(debug=debug_mode)
+    # Basic development server setup
+    logger.info("Starting Flask development server.")
+    app.run(host='0.0.0.0', port=app_config.WEB_PORT, debug=app_config.FLASK_DEBUG)
